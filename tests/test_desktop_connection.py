@@ -723,6 +723,69 @@ class LiveConnectionTests(unittest.TestCase):
 
 
 class MediaIntegrationTests(unittest.TestCase):
+    def test_webrtc_handshake_reports_transport_state(self):
+        from scripts.benchmark_remote import run
+
+        result = run(seconds=.1, width=320, height=240, fps=30, synthetic=True,
+                     warmup=0, display="cpu", decoder="h264")
+        self.assertFalse(result["errors"], result)
+        reports = {side: result[side]["session"]["extra"].get("rtc_transport")
+                   for side in ("host", "viewer")}
+        for side, transport in reports.items():
+            self.assertIsInstance(transport, dict, f"{side}: {result[side]}")
+            self.assertEqual(transport.get("connection_state"), "connected", reports)
+            self.assertEqual(transport.get("ice_state"), "completed", reports)
+            self.assertEqual(transport.get("dtls_state"), "connected", reports)
+            self.assertTrue(transport.get("selected_pairs"), reports)
+
+    def test_webrtc_transport_diagnostic_handles_failed_closed_and_unselected_ice(self):
+        from types import SimpleNamespace
+        from backend.transport.webrtc.ice import describe_runtime_ice
+        from backend.transport.webrtc.peer_connection import RtcSession
+
+        class Service:
+            def __init__(self):
+                self.stats = SimpleNamespace(extra={})
+                self._stop = threading.Event()
+                self._expected_stop = threading.Event()
+
+        for connection, ice, dtls, peer_closed in (
+            ("failed", "failed", "failed", False),
+            ("closed", "closed", "closed", True),
+            ("connecting", "checking", "connecting", False),
+        ):
+            service = Service()
+            session = RtcSession.__new__(RtcSession)
+            session.service = service
+            ice_transport = SimpleNamespace(
+                _connection=SimpleNamespace(_nominated={}),
+                iceGatherer=SimpleNamespace(getLocalCandidates=lambda: []),
+            )
+            dtls_transport = SimpleNamespace(state=dtls, transport=ice_transport)
+            transceiver = SimpleNamespace(sender=SimpleNamespace(transport=dtls_transport))
+            session.pc = SimpleNamespace(
+                connectionState=connection,
+                iceConnectionState=ice,
+                getTransceivers=lambda: [transceiver],
+                sctp=None,
+            )
+            session._closing = False
+            session.fail = lambda exc: setattr(session, "_failure", exc)
+            session._failure = None
+            # Diagnostic refresh is expected to tolerate absent nominated pairs,
+            # including transports already closed by aiortc.
+            describe_runtime_ice(session.pc)
+            diagnostic = session._transport_snapshot()
+            self.assertIsInstance(diagnostic, dict, connection)
+            self.assertEqual(diagnostic["connection_state"], connection)
+            self.assertEqual(diagnostic["ice_state"], ice)
+            self.assertEqual(diagnostic["dtls_state"], dtls)
+            self.assertEqual(diagnostic["selected_pairs"], [])
+            self.assertEqual(diagnostic["local_candidates"], [])
+            self.assertEqual(service.stats.extra["rtc_transport"], diagnostic)
+            if peer_closed:
+                self.assertTrue(diagnostic["local_candidates"] == [])
+
     def test_webrtc_reconfigures_real_media_and_recovers_failed_encoder(self):
         from scripts.benchmark_remote import run
         from backend.media.video.codec.inprocess import InprocessEncoder

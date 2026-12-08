@@ -9,6 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from packaging.requirements import Requirement
+from packaging.markers import default_environment
+from packaging.version import Version
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.media.video.codec.probe import resolve_ffmpeg_path
@@ -17,6 +21,42 @@ from scripts.package_windows import run_self_test
 
 
 class PackagingTests(unittest.TestCase):
+    def test_installed_cryptography_matches_project_constraints(self):
+        from importlib.metadata import PackageNotFoundError, version
+
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        try:
+            import tomllib
+            data = tomllib.loads(project.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.fail(f"无法读取 pyproject.toml 中的依赖约束: {exc}")
+
+        constraints = []
+        environment = default_environment()
+        for raw_requirement in data["project"].get("dependencies", []):
+            try:
+                requirement = Requirement(raw_requirement)
+            except Exception as exc:
+                self.fail(f"无法解析项目依赖约束 {raw_requirement!r}: {exc}")
+            if requirement.name.lower().replace("_", "-") != "cryptography":
+                continue
+            if requirement.marker is None or requirement.marker.evaluate(environment):
+                constraints.append(requirement.specifier)
+
+        if not constraints:
+            self.skipTest("当前平台的项目依赖未声明 cryptography 约束")
+        try:
+            installed = Version(version("cryptography"))
+        except PackageNotFoundError:
+            self.fail("项目约束要求安装 cryptography，但当前环境未安装")
+
+        for specifier in constraints:
+            if installed not in specifier:
+                self.fail(
+                    f"cryptography {installed} 不符合 pyproject.toml 约束 {specifier}; "
+                    "请按项目依赖重新安装当前平台的依赖"
+                )
+
     def test_update_helper_is_in_existing_collected_resources(self):
         from frontend.desktop.paths import resource_dir
         self.assertTrue((resource_dir() / "apply-update.ps1").is_file())

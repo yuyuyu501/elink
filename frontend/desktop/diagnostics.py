@@ -304,13 +304,23 @@ def _ffmpeg_report() -> dict:
 def _package_versions() -> dict:
     import importlib.metadata
 
-    wanted = ("PySide6", "pyinstaller", "av", "aiortc", "dxcam", "soundcard", "sounddevice", "numpy")
+    wanted = (
+        "PySide6", "pyinstaller", "av", "aiortc", "aioice", "pylibsrtp",
+        "pyOpenSSL", "cryptography", "dxcam", "soundcard", "sounddevice", "numpy",
+    )
     versions = {}
     for name in wanted:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
-            continue
+            versions[name] = "未安装"
+
+    try:
+        from cryptography.hazmat.backends.openssl.backend import backend
+
+        versions["cryptography_openssl"] = backend.openssl_version_text()
+    except Exception as exc:
+        versions["cryptography_openssl"] = f"不可用: {type(exc).__name__}: {exc}"
     return versions
 
 

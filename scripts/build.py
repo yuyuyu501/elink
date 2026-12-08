@@ -202,11 +202,22 @@ def _write_build_info(output: Path) -> None:
     from frontend.desktop import __version__
 
     versions: dict[str, str] = {}
-    for name in ("PySide6", "pyinstaller", "av", "aiortc", "soundcard", "sounddevice", "dxcam"):
+    wanted = (
+        "PySide6", "pyinstaller", "av", "aiortc", "aioice", "pylibsrtp",
+        "pyOpenSSL", "cryptography", "soundcard", "sounddevice", "dxcam",
+    )
+    for name in wanted:
         try:
             versions[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
-            continue
+            versions[name] = "未安装"
+
+    try:
+        from cryptography.hazmat.backends.openssl.backend import backend
+
+        versions["cryptography_openssl"] = backend.openssl_version_text()
+    except Exception as exc:
+        versions["cryptography_openssl"] = f"不可用: {type(exc).__name__}: {exc}"
 
     info = {
         "elink": __version__,

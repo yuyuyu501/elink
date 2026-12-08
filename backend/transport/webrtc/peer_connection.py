@@ -186,11 +186,17 @@ class RtcSession:
         self.pc.on("datachannel", self.control.attach)
         self.pc.on("track", self._track)
         self.pc.on("connectionstatechange", self._state)
+        self.pc.on("iceconnectionstatechange", self._transport_state)
+        self._transport_snapshot()
 
     def fail(self, exc):
         if (self._closing or self.service._stop.is_set()
                 or self.service._expected_stop.is_set()):
             return
+        try:
+            self._transport_snapshot()
+        except Exception:
+            logger.debug("记录 WebRTC 失败状态时发生错误", exc_info=True)
         self._failure = exc
         self.service._stop.set()
 
@@ -200,7 +206,85 @@ class RtcSession:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def _transport_snapshot(self):
+        """Refresh the best-effort WebRTC transport snapshot in session stats."""
+        from backend.transport.webrtc.ice import describe_runtime_ice
+
+        snapshot = {
+            "connection_state": getattr(self.pc, "connectionState", "unknown"),
+            "ice_state": getattr(self.pc, "iceConnectionState", "unknown"),
+            "dtls_state": "unknown",
+            "local_candidates": [],
+            "selected_pairs": [],
+        }
+        try:
+            snapshot["selected_pairs"] = describe_runtime_ice(self.pc)
+        except Exception:
+            logger.debug("读取 WebRTC ICE 诊断失败", exc_info=True)
+        snapshot["local_candidates"] = self._local_candidate_snapshot()
+        try:
+            transports = {}
+            for transceiver in self.pc.getTransceivers():
+                sender = getattr(transceiver, "sender", None)
+                transport = getattr(sender, "transport", None)
+                if transport is not None:
+                    transports[id(transport)] = transport
+            sctp = getattr(self.pc, "sctp", None)
+            if sctp is not None and getattr(sctp, "transport", None) is not None:
+                transport = sctp.transport
+                transports[id(transport)] = transport
+            states = [getattr(transport, "state", "unknown")
+                      for transport in transports.values()]
+            snapshot["dtls_state"] = states[0] if len(states) == 1 else states
+        except Exception:
+            logger.debug("读取 WebRTC DTLS 诊断失败", exc_info=True)
+        self.service.stats.extra["rtc_transport"] = snapshot
+        return snapshot
+
+    def _local_candidate_snapshot(self):
+        candidates = []
+        seen = set()
+        try:
+            transports = {}
+            for transceiver in self.pc.getTransceivers():
+                sender = getattr(transceiver, "sender", None)
+                dtls_transport = getattr(sender, "transport", None)
+                ice_transport = getattr(dtls_transport, "transport", None)
+                if ice_transport is not None:
+                    transports[id(ice_transport)] = ice_transport
+            sctp = getattr(self.pc, "sctp", None)
+            if sctp is not None and getattr(sctp, "transport", None) is not None:
+                ice_transport = getattr(sctp.transport, "transport", None)
+                if ice_transport is not None:
+                    transports[id(ice_transport)] = ice_transport
+            for transport in transports.values():
+                gatherer = getattr(transport, "iceGatherer", None)
+                if gatherer is None:
+                    continue
+                try:
+                    local_candidates = gatherer.getLocalCandidates()
+                except (AttributeError, RuntimeError):
+                    continue
+                for candidate in local_candidates:
+                    entry = {
+                        "address": getattr(candidate, "ip", None),
+                        "port": getattr(candidate, "port", None),
+                        "protocol": getattr(candidate, "protocol", None),
+                        "type": getattr(candidate, "type", None),
+                    }
+                    key = (entry["address"], entry["port"], entry["protocol"], entry["type"])
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(entry)
+        except Exception:
+            logger.debug("读取本地 ICE 候选诊断失败", exc_info=True)
+        return candidates
+
+    async def _transport_state(self):
+        self._transport_snapshot()
+
     async def _state(self):
+        self._transport_snapshot()
         if self.pc.connectionState == "connected":
             self._connected = True
             from backend.transport.webrtc.ice import describe_runtime_ice

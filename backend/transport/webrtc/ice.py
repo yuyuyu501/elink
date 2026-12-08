@@ -117,19 +117,31 @@ def host_candidate_media(media: SdpMedia, candidate: Candidate) -> None:
 
 
 def describe_runtime_ice(pc) -> list[dict]:
-    """Read the routes nominated by the pinned aiortc/aioice stack."""
+    """Read nominated routes, returning an empty list when ICE is unavailable."""
     routes = []
     seen = set()
-    for transceiver in pc.getTransceivers():
-        transport = transceiver.sender.transport.transport
-        if id(transport) in seen:
+    try:
+        transceivers = pc.getTransceivers()
+    except (AttributeError, RuntimeError):
+        return routes
+    for transceiver in transceivers:
+        sender = getattr(transceiver, "sender", None)
+        dtls_transport = getattr(sender, "transport", None)
+        transport = getattr(dtls_transport, "transport", None)
+        if transport is None or id(transport) in seen:
             continue
         seen.add(id(transport))
-        for pair in transport._connection._nominated.values():
-            routes.append({
-                "state": transport.state,
-                "local": [pair.local_candidate.host, pair.local_candidate.port],
-                "remote": [pair.remote_candidate.host, pair.remote_candidate.port],
-                "protocol": pair.local_candidate.transport,
-            })
+        try:
+            nominated = transport._connection._nominated
+            for pair in nominated.values():
+                routes.append({
+                    "state": getattr(transport, "state", "unknown"),
+                    "local": [pair.local_candidate.host, pair.local_candidate.port],
+                    "remote": [pair.remote_candidate.host, pair.remote_candidate.port],
+                    "protocol": pair.local_candidate.transport,
+                })
+        except (AttributeError, RuntimeError):
+            # Gathering, failed checks, and a closed transport can lack an ICE
+            # connection or nominated pairs; these are diagnostic-only paths.
+            continue
     return routes
