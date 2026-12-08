@@ -236,6 +236,9 @@ class DevicesPage(QWidget):
         self.row_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.scroll.setWidget(self.row_holder)
         layout.addWidget(self.scroll, 1)
+        # Keeps the title and group header pinned to the top when the list is collapsed.
+        layout.addStretch(0)
+        self._list_layout = layout
         return page
 
     def _build_detail(self) -> QWidget:
@@ -376,6 +379,9 @@ class DevicesPage(QWidget):
     def _toggle_group(self, expanded: bool) -> None:
         self.group_button.setIcon(icons.icon("chevron-down" if expanded else "chevron-right"))
         self.scroll.setVisible(expanded)
+        # Index 2 is the scroll area, index 3 is the trailing spacer.
+        self._list_layout.setStretch(2, 1 if expanded else 0)
+        self._list_layout.setStretch(3, 0 if expanded else 1)
 
     def _update_detail(self) -> None:
         if not self._selected_key:

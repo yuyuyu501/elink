@@ -8,7 +8,7 @@ import uuid
 from dataclasses import replace
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QTcpServer, QTcpSocket
 
 from . import settings as user_settings
 from .service import HostSettings, SessionService, ViewerSettings
@@ -308,7 +308,7 @@ class DesktopConnection(QObject):
         self._rejected_implementations.clear()
         sock.readyRead.connect(lambda: self._read() if sock is self.socket else None)
         sock.disconnected.connect(lambda: self._disconnected(sock))
-        sock.errorOccurred.connect(lambda _error: self._socket_error(sock))
+        sock.errorOccurred.connect(lambda error: self._socket_error(sock, error))
         self.changed.emit()
 
     def _accept(self) -> None:
@@ -937,10 +937,15 @@ class DesktopConnection(QObject):
             self._report("对端会话连接意外断开")
             self.disconnect()
 
-    def _socket_error(self, sock: QTcpSocket) -> None:
+    def _socket_error(self, sock: QTcpSocket, error=None) -> None:
         if sock is self.socket:
             if self.phase == "stopping":
                 self._complete_disconnect()
+                return
+            if error == QAbstractSocket.SocketError.RemoteHostClosedError:
+                # The peer closed the TCP connection; Qt's English "Remote host closed"
+                # is not a connection failure, so report it in plain Chinese instead.
+                self._fail("对端已关闭会话连接", notify=False)
                 return
             self._fail(f"连接失败：{sock.errorString()}", notify=False)
 
