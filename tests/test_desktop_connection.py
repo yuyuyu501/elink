@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QCoreApplication, QObject, QTimer, Signal
-from PySide6.QtNetwork import QTcpSocket
+from PySide6.QtNetwork import QAbstractSocket, QTcpSocket
 from PySide6.QtWidgets import QApplication
 
 from frontend.desktop.connection import DesktopConnection, PROTOCOL, picture_settings
@@ -173,6 +173,33 @@ class ConnectionTests(unittest.TestCase):
         self.assertTrue(self.errors)
         self.assertEqual(self.viewer.phase, "active")
         self.assertEqual(len(self.host_media.starts), 1)
+
+    def test_remote_protocol_error_is_kept_when_peer_closes_immediately(self):
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        sock = self.viewer.socket
+        message = self.viewer._encode("error", message="远端编码器初始化失败")
+        with patch.object(sock, "bytesAvailable", return_value=len(message)), patch.object(
+                self.viewer, "_read", side_effect=lambda: self.viewer._message(json.loads(message))):
+            self.viewer._socket_error(sock, QAbstractSocket.SocketError.RemoteHostClosedError)
+            self.viewer._flush_remote_close(sock)
+            self.viewer._finish_remote_close()
+        self.assertIn("远端编码器初始化失败", self.errors)
+        self.assertNotIn("对端已关闭会话连接", self.errors)
+
+    def test_remote_host_closed_without_final_frame_keeps_generic_message(self):
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        sock = self.viewer.socket
+        self.viewer._socket_error(sock, QAbstractSocket.SocketError.RemoteHostClosedError)
+        self.viewer._flush_remote_close(sock)
+        self.viewer._finish_remote_close()
+        self.assertIn("对端已关闭会话连接", self.errors)
+
+    def test_busy_host_rejection_reaches_viewer(self):
+        self.host.phase = "active"
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        wait_until(lambda: bool(self.errors))
+        self.assertIn("设备正在使用中", self.errors)
+        self.assertNotIn("对端已关闭会话连接", self.errors)
 
     def test_picture_applies_50_mbps_to_both_sides(self):
         self.connect()

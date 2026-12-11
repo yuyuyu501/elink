@@ -66,6 +66,11 @@ class DesktopConnection(QObject):
         self._stop_deadline = 0.0
         self._ping_token = None
         self._closing = False
+        self._remote_close_pending = False
+        self._remote_close_timer = QTimer(self)
+        self._remote_close_timer.setSingleShot(True)
+        self._remote_close_timer.setInterval(25)
+        self._remote_close_timer.timeout.connect(self._finish_remote_close)
         self._codec_enabled = False
         self._peer_caps = None
         self._selection = None
@@ -309,14 +314,18 @@ class DesktopConnection(QObject):
         sock.readyRead.connect(lambda: self._read() if sock is self.socket else None)
         sock.disconnected.connect(lambda: self._disconnected(sock))
         sock.errorOccurred.connect(lambda error: self._socket_error(sock, error))
+        sock.disconnected.connect(lambda: self._flush_remote_close(sock))
         self.changed.emit()
 
     def _accept(self) -> None:
         while self.server.hasPendingConnections():
             sock = self.server.nextPendingConnection()
             if self.busy:
-                sock.write(self._encode("error", message="设备正在使用中"))
+                # A short-lived rejection socket must flush its final protocol frame
+                # before closing, otherwise the requester sees only a generic TCP reset.
                 sock.disconnected.connect(sock.deleteLater)
+                sock.write(self._encode("error", message="设备正在使用中"))
+                sock.flush()
                 sock.disconnectFromHost()
                 continue
             self._attach(sock, "host")
@@ -362,10 +371,10 @@ class DesktopConnection(QObject):
 
     def _send(self, kind: str, **values) -> None:
         if self.socket is not None:
-            if (kind in {"error", "media_failed", "candidate_failed", "rollback"}
-                    and self.fault_id and self.fault_id == getattr(self.service, "failure_id", "")):
+            if kind in {"error", "media_failed", "candidate_failed", "rollback"}:
                 values.setdefault("diagnostic", remote_details(getattr(self.service, "failure_details", {})))
-                values.setdefault("fault_id", self.fault_id)
+                if self.fault_id:
+                    values.setdefault("fault_id", self.fault_id)
                 values.setdefault("source", self.identity)
             if self._codec_enabled:
                 values.setdefault("revision", self._revision)
@@ -391,7 +400,7 @@ class DesktopConnection(QObject):
                     return
             if len(self._buffer) > MAX_MESSAGE:
                 raise ValueError("会话消息过长")
-        except (ValueError, TypeError, KeyError) as exc:
+        except Exception as exc:
             self._report(exc)
             self._fail(str(exc))
 
@@ -934,8 +943,32 @@ class DesktopConnection(QObject):
             if self.phase == "stopping":
                 self._complete_disconnect()
                 return
+            if self._remote_close_pending:
+                self._flush_remote_close(sock)
+                return
             self._report("对端会话连接意外断开")
             self.disconnect()
+
+    def _flush_remote_close(self, sock: QTcpSocket) -> None:
+        if sock is not self.socket or not self._remote_close_pending:
+            return
+        if sock.bytesAvailable():
+            self._read()
+            if sock is not self.socket or self.phase == "stopping":
+                return
+        if not self._remote_close_timer.isActive():
+            self._remote_close_timer.start()
+
+    def _finish_remote_close(self) -> None:
+        sock = self.socket
+        if sock is None or not self._remote_close_pending or self.phase == "stopping":
+            return
+        if sock.bytesAvailable():
+            self._read()
+            if sock is not self.socket or self.phase == "stopping":
+                return
+        self._remote_close_pending = False
+        self._fail("对端已关闭会话连接", notify=False)
 
     def _socket_error(self, sock: QTcpSocket, error=None) -> None:
         if sock is self.socket:
@@ -943,9 +976,10 @@ class DesktopConnection(QObject):
                 self._complete_disconnect()
                 return
             if error == QAbstractSocket.SocketError.RemoteHostClosedError:
-                # The peer closed the TCP connection; Qt's English "Remote host closed"
-                # is not a connection failure, so report it in plain Chinese instead.
-                self._fail("对端已关闭会话连接", notify=False)
+                # Qt can report RemoteHostClosedError before delivering readyRead.
+                # Defer teardown until disconnected, when all final bytes are readable.
+                self._remote_close_pending = True
+                self._flush_remote_close(sock)
                 return
             self._fail(f"连接失败：{sock.errorString()}", notify=False)
 
