@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field, replace
+from pathlib import Path
+
+from PySide6.QtCore import QIODevice, QSaveFile
 
 from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
 from backend.input_capture.mouse import mouse_mode, sensitivity_value
@@ -16,6 +19,7 @@ from backend.logging.logger import get_logger
 from backend.media.video.codec.probe import CODEC_DEVICE_KEYS, codec_options, decoder_name
 
 from .paths import data_dir, settings_file
+from .wire import valid_id
 
 logger = get_logger(__name__)
 
@@ -92,6 +96,59 @@ class UiSettings:
     admin_startup: bool = False
     update_previews: bool = True
     device_name: str = ""
+
+
+def _allowlist_file() -> Path:
+    return data_dir() / "config" / "share_allowlist.json"
+
+
+def _read_allowlist(path: Path) -> dict[str, str]:
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    if not isinstance(records, dict):
+        return {}
+    return {
+        key: mode for key, mode in records.items() if valid_id(key) and mode in ("view", "control")
+    }
+
+
+def load_share_allowlist() -> dict[str, str]:
+    """只读取本机明确记住的来访 ID，不导入旧配对记录或设备偏好。"""
+    try:
+        return _read_allowlist(_allowlist_file())
+    except OSError:
+        return {}
+
+
+def remember_share(visitor: str, mode: str) -> bool:
+    if not valid_id(visitor) or mode not in ("view", "control"):
+        return False
+    try:
+        path = _allowlist_file()
+        # A failed read must not turn a later approval into a replacement of the whole list.
+        records = _read_allowlist(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    records[visitor] = mode
+    data = (json.dumps(records, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    file = QSaveFile(str(path))
+    if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+        return False
+    if file.write(data) != len(data):
+        file.cancelWriting()
+        return False
+    return file.commit()
+
+
+def clear_share_allowlist() -> bool:
+    try:
+        _allowlist_file().unlink(missing_ok=True)
+    except OSError:
+        return False
+    return True
 
 
 def _read() -> dict:

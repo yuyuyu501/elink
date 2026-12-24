@@ -15,17 +15,26 @@ class RemoteSessionTest {
     private fun session(control: Boolean = true) = Negotiation("bbbbbbbb", peer, control)
     private fun Negotiation.message(key: String) = JsonObject(sample(key) + ("session" to JsonPrimitive(id)))
 
-    @Test fun ownerAnnouncementAloneNeverSuppliesAnIdentityOrOverridesBrokenPolicy() {
-        val advertised = Wire.announcement(sample("owner_announcement").toString().encodeToByteArray(), "192.0.2.2")!!
-        val legacy = assertThrows(IdentityFailure::class.java) { managedRoot(null, peer.mobileOwner) }
-        assertTrue(legacy.reason.contains("电脑端不支持个人设备直连"))
-        val unverified = assertThrows(IdentityFailure::class.java) { managedRoot(null, advertised.mobileOwner) }
-        assertTrue(unverified.reason.contains("无法独立核验设备归属"))
-        for (owner in listOf(false, true)) {
-            for (broken in listOf("", "not-a-certificate")) {
-                val failure = assertThrows(IdentityFailure::class.java) { managedRoot(broken, owner) }
-                assertEquals("受管信任根无效或已过期", failure.reason)
+    @Test fun requestsAndRepliesMustReferToTheSelectedComputer() {
+        for (control in listOf(false, true)) {
+            val n = session(control)
+            val request = Wire.read(n.request().inputStream())
+            assertEquals(JsonPrimitive(peer.id), request["target"])
+            val reply = n.message("capabilities")
+            n.checkPeer(reply)
+            for (field in listOf("id", "target")) {
+                val wrong = JsonObject(reply + (field to JsonPrimitive("dddddddd")))
+                assertThrows(IllegalArgumentException::class.java) { n.checkPeer(wrong) }
             }
+            assertFalse(n.ready || n.active || n.control)
+        }
+    }
+
+    @Test fun busySelfAndMalformedTargetsCannotStartRequests() {
+        for (target in listOf(peer.copy(busy = true), peer.copy(id = "bbbbbbbb"), peer.copy(id = "bad"))) {
+            val n = Negotiation("bbbbbbbb", target, true)
+            assertThrows(IllegalStateException::class.java) { n.request() }
+            assertFalse(n.ready || n.active || n.control)
         }
     }
 
@@ -37,14 +46,6 @@ class RemoteSessionTest {
             assertThrows(RouteChanged::class.java) { n.request() }
             assertFalse(n.ready || n.active || n.control)
         }
-    }
-
-    @Test fun desktopIdentityMustMatchSignedUriExactly() {
-        val uri = "urn:elink:host:${peer.id}"
-        assertTrue(matchesDesktop(listOf(listOf(6, uri)), peer.id))
-        assertFalse(matchesDesktop(listOf(listOf(2, uri)), peer.id))
-        assertFalse(matchesDesktop(listOf(listOf(6, uri + "a")), peer.id))
-        assertFalse(matchesDesktop(null, peer.id))
     }
 
     @Test fun freshSessionMatchesSharedRequestAndSelection() {
@@ -61,7 +62,29 @@ class RemoteSessionTest {
         assertFalse(n.control)
     }
 
-    @Test fun trustedInitialAndRepeatSessionsNegotiateOnceWithoutAnApprovalMessage() {
+    @Test fun whileWaitingOnlyTheHostMayGrantAccessAndCancellationNeedsNoSelection() {
+        for (control in listOf(false, true)) {
+            val n = session(control)
+            val request = Wire.read(n.request().inputStream())
+            assertFalse("remember" in request || "pinned" in request)
+            assertThrows(IllegalArgumentException::class.java) { n.mode(true) }
+            assertThrows(IllegalStateException::class.java) { n.select() }
+            val bye = Wire.read(n.frame("bye").inputStream())
+            assertEquals(JsonPrimitive("bye"), bye["kind"])
+            assertEquals(request["session"], bye["session"])
+            assertEquals(JsonPrimitive(0), bye["revision"])
+            assertFalse(n.ready || n.active || n.control || n.text || n.touch)
+        }
+    }
+
+    @Test fun refusalTimeoutAndBusyHaveDistinctMessages() {
+        assertEquals("电脑未允许共享桌面", shareFailure("被控端未允许共享桌面"))
+        assertEquals("电脑共享确认超时", shareFailure("被控端 Elink 确认超时"))
+        assertEquals("设备正在使用中", shareFailure("设备正在使用中"))
+        assertEquals("电脑会话超时", shareFailure("桌面会话启动超时"))
+    }
+
+    @Test fun initialAndRepeatSessionsNegotiateOnceWithoutAnApprovalMessage() {
         repeat(2) {
             val n = session()
             val request = Wire.read(n.request().inputStream())

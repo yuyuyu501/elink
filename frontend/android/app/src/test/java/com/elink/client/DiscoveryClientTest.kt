@@ -11,7 +11,7 @@ class DiscoveryClientTest {
     @Test fun oneRowUsesOneCompleteLiveAnnouncementAndExpiresEachAddress() {
         val paths = DiscoveryPaths()
         val route = DiscoveryRoute(1, true)
-        val busy = pc.copy(address = "192.0.2.2", port = 49325, busy = true, probe = false, mobileOwner = true)
+        val busy = pc.copy(address = "192.0.2.2", port = 49325, busy = true, probe = false)
         paths.remember(route, pc, 0)
         paths.remember(route, busy, 8000)
         assertEquals(pc.copy(route = route), paths.devices(15000).single())

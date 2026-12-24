@@ -86,7 +86,7 @@ class SettingsPage(QWidget):
         scroll.setWidget(holder)
         outer.addWidget(scroll, 1)
 
-        general = Card("常规", "启动与关闭时的本机行为")
+        general = Card("常规", "本机行为与桌面共享权限")
         self.startup_row = SettingRow(
             "power", "开机时自启动", "登录 Windows 后自动启动 elink（当前用户启动项）"
         )
@@ -106,6 +106,9 @@ class SettingsPage(QWidget):
         self.gamepad_backend.setEnabled(detect().is_windows)
         general.add(label("本机手柄注入后端"))
         general.add(self.gamepad_backend)
+        general.add(divider())
+        self.clear_allowlist = QPushButton("清除本机白名单")
+        general.add(self.clear_allowlist)
         content.addWidget(general)
 
         data = Card("数据与诊断", "设置、日志与截图都保存在本机")

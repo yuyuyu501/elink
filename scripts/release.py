@@ -330,7 +330,16 @@ def download(asset, folder):
             if offset == size and "sha256:" + digest(path) == asset["digest"]:
                 return
             offset = 0
-        request = urllib.request.Request(asset["browser_download_url"])
+        token = os.getenv("GH_TOKEN")
+        if token:
+            # 私有仓库需从固定仓库的 API 获取资产，不向重定向的存储地址转发凭据。
+            asset_id = asset.get("id")
+            require(type(asset_id) is int and asset_id > 0, "Invalid release asset ID")
+            request = urllib.request.Request(f"{API}/releases/assets/{asset_id}")
+            request.add_header("Accept", "application/octet-stream")
+            request.add_unredirected_header("Authorization", f"Bearer {token}")
+        else:
+            request = urllib.request.Request(asset["browser_download_url"])
         if offset:
             request.add_header("Range", f"bytes={offset}-")
         try:

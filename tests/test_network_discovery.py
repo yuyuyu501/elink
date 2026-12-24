@@ -162,16 +162,6 @@ class NetworkCandidateTests(unittest.TestCase):
 
 
 class DiscoveryTests(unittest.TestCase):
-    def test_desktop_tls_is_explicit_and_never_a_grant(self):
-        service = DiscoveryService(instance_id="bbbbbbbb")
-        with patch("backend.network_access.grant") as grant:
-            for value in (True, "true", False, 1, None):
-                service._remember(dict(PEER, desktop_tls=value), "192.0.2.9")
-                self.assertEqual(service.peers()[0]["desktop_tls"], value is True)
-            service._remember(PEER, "192.0.2.9")
-            self.assertFalse(service.peers()[0]["desktop_tls"])
-            grant.assert_not_called()
-
     def test_mobile_requires_windows_host_with_listener(self):
         for platform in (Platform.WINDOWS, Platform.LINUX):
             with patch(
@@ -179,12 +169,12 @@ class DiscoveryTests(unittest.TestCase):
             ):
                 service = DiscoveryService(instance_id="bbbbbbbb")
                 self.assertFalse(service._payload("announce")["mobile_session_v1"])
-                self.assertFalse(service._payload("announce").get("mobile_owner_v1", False))
                 service.set_connection(49321, False)
-                self.assertFalse(service._payload("announce").get("mobile_owner_v1", False))
                 self.assertEqual(
                     service._payload("announce")["mobile_session_v1"], platform == Platform.WINDOWS
                 )
+                service.set_connection(0, False)
+                self.assertFalse(service._payload("announce")["mobile_session_v1"])
                 service.deleteLater()
 
     def test_obsolete_capability_is_neither_cached_nor_announced(self):
@@ -195,8 +185,8 @@ class DiscoveryTests(unittest.TestCase):
             self.assertNotIn("pair_tls", service._payload("announce"))
             grant.assert_not_called()
 
-    def test_tls_listener_follows_newest_path_without_adapter_preference(self):
-        msg = {**PEER, "session_port": 49321, "desktop_tls": True}
+    def test_listener_follows_newest_path_without_adapter_preference(self):
+        msg = {**PEER, "session_port": 49321}
         for ip, interface in (
             ("100.64.0.2", "Tailscale"),
             ("192.168.1.10", "Ethernet"),

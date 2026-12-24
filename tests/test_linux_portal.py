@@ -1,7 +1,6 @@
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -9,7 +8,7 @@ from unittest.mock import Mock, PropertyMock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtNetwork import QHostAddress
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress
 from PySide6.QtWidgets import QApplication
 
 from backend.config.schema import CaptureConfig
@@ -20,7 +19,6 @@ from backend.media.video.capture.linux import portal
 from backend.platform import Platform, PlatformInfo
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
-from scripts.benchmark_remote import isolated_identities
 
 APP = QApplication.instance() or QApplication([])
 
@@ -164,6 +162,10 @@ class PortalTests(unittest.TestCase):
 
 class PortalConnectionTests(unittest.TestCase):
     def setUp(self):
+        self.allowlist = self.enterContext(
+            patch("frontend.desktop.settings.load_share_allowlist", return_value={})
+        )
+        self.save = self.enterContext(patch("frontend.desktop.settings.remember_share"))
         info = PlatformInfo(Platform.LINUX, "x86_64")
         self.enterContext(patch.dict(os.environ, WAYLAND_DISPLAY="mock"))
         self.mode = self.enterContext(
@@ -180,14 +182,14 @@ class PortalConnectionTests(unittest.TestCase):
         self.host = DesktopConnection(SessionService(), "bbbbbbbb", HostSettings())
         self.addCleanup(self.host.close)
 
-    def request(self, control=True):
+    def request(self, control=True, *, approve=True):
         conn = self.host
         conn.role, conn.phase = "host", "connecting"
         conn.socket = Mock()
+        conn.socket.state.return_value = QAbstractSocket.SocketState.ConnectedState
         self.addCleanup(setattr, conn, "socket", None)
         self.start = self.enterContext(patch.object(conn.service, "start_host"))
         self.enterContext(patch.object(conn, "_report"))
-        conn._tls = Mock(established=True, mode="control")
         conn._message(
             dict(
                 kind="request",
@@ -199,8 +201,45 @@ class PortalConnectionTests(unittest.TestCase):
                 picture=saved_picture(ViewerSettings()),
             )
         )
+        if not self.allowlist.return_value:
+            self.assertEqual(conn.phase, "authorizing")
+            self.assertEqual(
+                conn.pending_share.can_control, control and self.mode.return_value != "view"
+            )
+            self.factory.assert_not_called()
+            self.start.assert_not_called()
+            if not approve:
+                return
+            conn.answer_share(conn.pending_share, "control" if control else "view", remember=True)
         self.assertEqual(conn.phase, "portal")
         self.start.assert_not_called()
+
+    def test_declining_elink_never_opens_the_system_prompt(self):
+        self.request(approve=False)
+        self.host.answer_share(self.host.pending_share, "deny", remember=True)
+        self.factory.assert_not_called()
+        self.start.assert_not_called()
+        self.save.assert_not_called()
+        self.assertEqual(self.host.phase, "idle")
+
+    def test_allowlist_does_not_skip_portal_and_clearing_revokes_pending_grant(self):
+        self.allowlist.return_value = {"aaaaaaaa": "control"}
+        self.request()
+        self.assertIsNone(self.host.pending_share)
+        self.factory.assert_called_once_with(True)
+        with patch("frontend.desktop.settings.clear_share_allowlist", return_value=True):
+            self.assertTrue(self.host.clear_share_allowlist())
+        self.grant.close.assert_called_once()
+        self.start.assert_not_called()
+        self.save.assert_not_called()
+
+    def test_portal_denial_does_not_persist_consent(self):
+        self.request()
+        self.grant.poll.side_effect = portal.CaptureError("denied")
+        self.host._tick()
+        self.grant.close.assert_called_once()
+        self.start.assert_not_called()
+        self.save.assert_not_called()
 
     def test_no_media_before_first_frame_and_permissions_downgrade(self):
         conn = self.host
@@ -214,9 +253,11 @@ class PortalConnectionTests(unittest.TestCase):
         self.assertFalse(self.start.call_args.args[0].allow_inject)
         self.assertIs(self.start.call_args.kwargs["portal"], self.grant)
         self.assertIn(
-            "mode", [json.loads(c.args[1])["kind"] for c in conn._tls.send.call_args_list]
+            "mode", [json.loads(c.args[0])["kind"] for c in conn.socket.write.call_args_list]
         )
-        conn.phase = "active"
+        conn._host_prepared()
+        conn._message(dict(kind="active", id="aaaaaaaa", session="cccccccc"))
+        self.save.assert_called_once_with("aaaaaaaa", "view")
         conn._message(dict(kind="mode", control=True))
         self.assertFalse(conn._control)
         self.grant.poll.side_effect = portal.CaptureError("revoked")
@@ -233,13 +274,18 @@ class PortalConnectionTests(unittest.TestCase):
         self.start.assert_not_called()
 
     def test_timeout_does_not_restart_when_opening_portal(self):
-        self.request(False)
+        self.request(False, approve=False)
         self.host._started -= 20
+        start = self.host._started
+        self.host.answer_share(self.host.pending_share, "view", remember=True)
+        self.assertEqual(self.host._started, start)
         self.factory.assert_called_once_with(False)
         self.host._started -= 6
+        self.grant.poll.return_value = True
         self.host._tick()
         self.grant.close.assert_called_once()
         self.start.assert_not_called()
+        self.save.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux", "Linux WebRTC media integration")
     def test_synthetic_wayland_watch_over_webrtc(self):
@@ -248,8 +294,6 @@ class PortalConnectionTests(unittest.TestCase):
         viewer = DesktopConnection(SessionService(), "aaaaaaaa", HostSettings())
         self.addCleanup(viewer.close)
         errors, frames = [], []
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        host.credentials, viewer.credentials = isolated_identities(root, host.identity)
         host.error.connect(errors.append)
         viewer.error.connect(errors.append)
         viewer.service.frame_ready.connect(frames.append)
@@ -278,12 +322,14 @@ class PortalConnectionTests(unittest.TestCase):
                 id=host.identity,
                 ip="127.0.0.1",
                 session_port=host.server.serverPort(),
-                desktop_tls=True,
             ),
             settings,
             True,
         )
         self.factory.assert_not_called()
+        wait(lambda: host.pending_share is not None)
+        self.factory.assert_not_called()
+        host.answer_share(host.pending_share, "view")
         wait(lambda: host.phase == viewer.phase == "active" and len(frames) >= 3)
         self.assertEqual(viewer.capture_actual, "pipewire")
         self.assertFalse(

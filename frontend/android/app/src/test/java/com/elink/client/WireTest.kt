@@ -34,13 +34,50 @@ class WireTest {
         assertNull(Wire.announcement(Wire.query("bbbbbbbb"), "127.0.0.1"))
     }
 
-    @Test fun mobileRequiresExplicitTlsAndDoesNotDependOnProbe() {
+    @Test fun busyIsOptionalButMustBeBooleanAndBlocksBothActions() {
+        val ad = sample("announcement") - "busy"
+        fun read(value: JsonElement? = null): Peer {
+            val fields = if (value == null) ad else ad + ("busy" to value)
+            return Wire.announcement(JsonObject(fields).toString().encodeToByteArray(), "192.0.2.1")!!
+        }
+        for (idle in listOf(read(), read(JsonPrimitive(false)))) {
+            assertNull(idle.unavailable)
+            assertNull(idle.remoteError)
+        }
+        val busy = read(JsonPrimitive(true))
+        assertEquals("设备正在使用中", busy.unavailable)
+        assertEquals(busy.unavailable, busy.remoteError)
+        for (bad in listOf(JsonNull, JsonPrimitive(1), JsonPrimitive("false"))) {
+            assertThrows(RuntimeException::class.java) { read(bad) }
+        }
+    }
+
+    @Test fun mobileFramesRejectInvalidIdentifiersAndFieldTypes() {
+        for (key in listOf("request", "ready")) {
+            val message = sample(key)
+            fun read(fields: Map<String, JsonElement>) = Wire.read((JsonObject(fields).toString() + "\n").byteInputStream())
+            assertEquals(message, read(message))
+            for ((field, value) in listOf(
+                "proto" to JsonPrimitive("elink-session-v2"), "kind" to JsonPrimitive(" "),
+                "target" to message.getValue("id"), "id" to JsonPrimitive("bad"),
+                "session" to JsonNull, "mobile_session_v1" to JsonPrimitive(1),
+                "revision" to JsonPrimitive(false), "revision" to JsonPrimitive("0"),
+                "control" to JsonPrimitive("false")
+            )) {
+                assertThrows("$key: $field", RuntimeException::class.java) { read(message + (field to value)) }
+            }
+            if (key == "request") {
+                assertThrows(RuntimeException::class.java) { read(message + ("revision" to JsonPrimitive(1))) }
+            }
+        }
+    }
+
+    @Test fun mobileDoesNotDependOnProbe() {
         fun read(m: Map<String, JsonElement>) = Wire.announcement(
             JsonObject(m).toString().encodeToByteArray(), "192.0.2.1"
         )!!
         val ad = sample("announcement")
         assertNull(read(ad - "probe_only").remoteError)
-        assertNotNull(read(ad - "desktop_tls").remoteError)
         assertNotNull(read(ad - "mobile_session_v1").remoteError)
         assertNull(read(ad - "mobile_session_v1").unavailable)
         assertThrows(IllegalArgumentException::class.java) { read(ad + ("mobile_session_v1" to JsonPrimitive("true"))) }
@@ -48,24 +85,6 @@ class WireTest {
             val message = sample(key)
             assertEquals(message, Wire.read((message.toString() + "\n").byteInputStream()))
         }
-    }
-
-    @Test fun ownerAnnouncementIsOptionalAndCannotEnableMobileOrProbe() {
-        fun read(m: Map<String, JsonElement>) = Wire.announcement(
-            JsonObject(m).toString().encodeToByteArray(), "192.0.2.1"
-        )!!
-        val ad = sample("owner_announcement")
-        assertFalse(read(sample("announcement")).mobileOwner)
-        assertFalse(read(ad + ("mobile_owner_v1" to JsonPrimitive(false))).mobileOwner)
-        assertTrue(read(ad).mobileOwner)
-        assertNotNull(read(ad).unavailable)
-        for (key in listOf("desktop_tls", "mobile_session_v1", "session_port")) {
-            val incomplete = read(ad - key)
-            assertFalse(incomplete.mobileOwner)
-            assertNotNull(incomplete.remoteError)
-        }
-        assertFalse(read(ad + ("platform" to JsonPrimitive("Linux"))).mobileOwner)
-        assertFalse(read(ad + ("roles" to JsonArray(emptyList()))).mobileOwner)
     }
 
     @Test fun framingAndIdentifiers() {

@@ -35,7 +35,6 @@ def valid_discovery(message) -> bool:
         and isinstance(message.get("busy", False), bool)
         and isinstance(message.get("probe_only", False), bool)
         and isinstance(message.get("mobile_session_v1", False), bool)
-        and isinstance(message.get("mobile_owner_v1", False), bool)
         and isinstance(roles, list)
         and all(isinstance(role, str) for role in roles)
     )
@@ -67,6 +66,23 @@ def encode_session(kind: str, **values) -> bytes:
     return data + b"\n"
 
 
+def _valid_mobile_frame(message: dict) -> bool:
+    kind = message["kind"]
+    mobile = message.get("mobile_session_v1", False)
+    if mobile is False:
+        return True
+    revision = message.get("revision")
+    return (
+        mobile is True
+        and all(valid_id(message.get(field)) for field in ("id", "target", "session"))
+        and message["id"] != message["target"]
+        and type(revision) is int
+        and revision >= 0
+        and (kind != "request" or (revision == 0 and "control" in message))
+        and type(message.get("control", False)) is bool
+    )
+
+
 def session_messages(buffer: bytearray, data: bytes) -> Iterator[dict]:
     buffer.extend(data)
     while (end := buffer.find(b"\n")) != -1:
@@ -82,7 +98,8 @@ def session_messages(buffer: bytearray, data: bytes) -> Iterator[dict]:
             not isinstance(message, dict)
             or message.get("proto") != SESSION_PROTOCOL
             or not isinstance(message.get("kind"), str)
-            or not message["kind"]
+            or not message["kind"].strip()
+            or (message["kind"] in {"request", "ready"} and not _valid_mobile_frame(message))
         ):
             raise ValueError("会话协议不匹配")
         yield message

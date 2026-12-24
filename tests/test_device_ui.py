@@ -8,19 +8,22 @@ import time
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QMouseEvent, QPainter, QPixmap
+from PySide6.QtNetwork import QAbstractSocket, QHostAddress
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialogButtonBox,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QStyle,
     QStyleOptionSlider,
@@ -28,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from backend.platform import Platform, PlatformInfo
 from frontend.desktop import icons
-from frontend.desktop.connection import DesktopConnection
+from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.discovery import DiscoveryService
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.settings import UiSettings
@@ -345,11 +348,122 @@ class DevicePageTests(unittest.TestCase):
 
 
 class WindowConnectionTests(unittest.TestCase):
-    def test_no_access_prompts_or_codes_while_sharing(self):
+    def incoming(self, control=True):
+        conn = self.window.connection
+        conn.role, conn.phase = "host", "connecting"
+        conn.socket = Mock()
+        conn.socket.state.return_value = QAbstractSocket.SocketState.ConnectedState
+        conn.socket.peerAddress.return_value = QHostAddress("192.0.2.7")
+        conn._message(
+            dict(
+                kind="request",
+                id=PEER["id"],
+                session="cccccccc",
+                target=conn.identity,
+                control=control,
+                picture=saved_picture(ViewerSettings()),
+                transport="webrtc",
+            )
+        )
+        prompt = self.window._share_prompt
+        self.assertIsNotNone(prompt)
+        self.assertTrue(prompt.isVisible())
+        self.assertIs(prompt.request, conn.pending_share)
+        return prompt
+
+    def test_share_prompt_restores_window_uses_plain_text_and_defaults_to_deny(self):
         window = self.window
         conn = window.connection
-        self.assertFalse(hasattr(conn, "approval_requested"))
-        self.assertFalse(hasattr(window, "_share_request"))
+        self.peers.return_value = [dict(PEER, name="<b>Study</b>")]
+        window.hide()
+        with patch.object(window, "_restore_window", wraps=window._restore_window) as restore:
+            prompt = self.incoming()
+            restore.assert_called_once()
+        self.assertTrue(window.isVisible())
+        self.assertEqual(prompt.textFormat(), Qt.TextFormat.PlainText)
+        for field in ("<b>Study</b>", PEER["id"], "192.0.2.7", "观看并控制"):
+            self.assertIn(field, prompt.text())
+        self.assertNotIn("核对码", prompt.text())
+        self.assertEqual({b.text() for b in prompt.buttons()}, {"拒绝", "仅观看", "允许控制"})
+        self.assertEqual(prompt.defaultButton().text(), "拒绝")
+        self.assertIs(prompt.defaultButton(), prompt.escapeButton())
+        self.assertFalse(prompt.checkBox().isChecked())
+        conn.approval_requested.emit(conn.pending_share)
+        self.assertIs(window._share_prompt, prompt)
+        prompt.checkBox().setChecked(True)
+        QTest.keyClick(prompt, Qt.Key.Key_Escape)
+        self.assertIsNone(window._share_prompt)
+        self.assertFalse(conn.busy)
+        self.peers.return_value = []
+        window.showMinimized()
+        prompt = self.incoming(False)
+        self.assertFalse(window.isMinimized())
+        self.assertIsNone(prompt.control_button)
+        self.assertFalse(prompt.checkBox().isChecked())
+        prompt.close()
+        self.assertFalse(conn.busy)
+
+    def test_share_prompt_only_remembers_the_selected_mode_after_first_frame(self):
+        conn = self.window.connection
+        with (
+            patch.object(conn.service, "start_host") as start,
+            patch("frontend.desktop.settings.remember_share", return_value=True) as save,
+        ):
+            prompt = self.incoming()
+            prompt.checkBox().setChecked(True)
+            prompt.view_button.click()
+            self.assertIsNone(self.window._share_prompt)
+            self.assertFalse(start.call_args.args[0].allow_inject)
+            save.assert_not_called()
+            conn._host_prepared()
+            conn._message(dict(kind="active", id=PEER["id"], session="cccccccc"))
+            save.assert_called_once_with(PEER["id"], "view")
+            conn._message(dict(kind="bye"))
+
+    def test_prompt_tracks_host_input_switch_cancellation_timeout_and_exit(self):
+        window = self.window
+        conn = window.connection
+        with patch.object(conn.service, "start_host") as start:
+            prompt = self.incoming()
+            window.host_page.allow_inject.setChecked(False)
+            self.assertFalse(prompt.control_button.isVisible())
+            conn._message(dict(kind="bye"))
+            self.assertIsNone(window._share_prompt)
+            self.assertIsNone(self.incoming().control_button)
+            window._share_prompt.hide()
+            conn._started -= 26
+            conn._tick()
+            self.assertIsNone(window._share_prompt)
+            self.incoming()
+            window.request_exit()
+            self.assertIsNone(window._share_prompt)
+            start.assert_not_called()
+
+    def test_clear_allowlist_requires_confirmation_and_shows_result(self):
+        button = self.window.settings_page.clear_allowlist
+        self.assertEqual(button.text(), "清除本机白名单")
+        with (
+            patch.object(
+                QMessageBox, "question", return_value=QMessageBox.StandardButton.No
+            ) as ask,
+            patch.object(
+                self.window.connection, "clear_share_allowlist", side_effect=[False, True]
+            ) as clear,
+        ):
+            button.click()
+            clear.assert_not_called()
+            self.assertEqual(ask.call_args.args[-1], QMessageBox.StandardButton.No)
+            ask.return_value = QMessageBox.StandardButton.Yes
+            button.click()
+            self.assertIn("未能清除", self.window.notice_bar._message)
+            button.click()
+            self.assertEqual(self.window.notice_bar._message, "已清除本机白名单")
+            self.assertEqual(clear.call_count, 2)
+
+    def test_no_additional_access_prompts_or_codes_while_sharing(self):
+        window = self.window
+        conn = window.connection
+        self.assertIsNone(window._share_prompt)
         self.assertFalse(hasattr(window.settings_page, "clear_access"))
         self.assertFalse(hasattr(window.settings_page, "free_control_row"))
         self.assertNotIn("免确认", window.windowTitle())
@@ -361,6 +475,7 @@ class WindowConnectionTests(unittest.TestCase):
             for phase in ("connecting", "negotiating", "preparing", "active"):
                 conn.phase = phase
                 conn.changed.emit()
+                self.assertIsNone(window._share_prompt)
                 self.assertNotIn("核对码", window.notice_bar._message)
             for conn._control, label in ((True, "允许控制"), (False, "仅观看")):
                 conn.changed.emit()
@@ -443,7 +558,16 @@ class WindowConnectionTests(unittest.TestCase):
     def setUp(self):
         self.mocks = ExitStack()
         self.addCleanup(self.mocks.close)
+        self.enterContext(
+            patch.dict(os.environ, ELINK_DATA_DIR=self.enterContext(TemporaryDirectory()))
+        )
         if sys.platform != "win32":
+            self.enterContext(
+                patch(
+                    "frontend.desktop.connection.detect",
+                    return_value=PlatformInfo(Platform.WINDOWS, "x86_64"),
+                )
+            )
             for module in ("window", "devices_page", "stream_window"):
                 self.enterContext(
                     patch(
@@ -547,6 +671,15 @@ class WindowConnectionTests(unittest.TestCase):
         self.assertEqual(self.window.stack.currentIndex(), PAGE_INDEX["devices"])
         self.window._open_stream_window()
         self.assertIs(stream, self.window._stream_window)
+        sock = Mock()
+        sock.state.return_value = QAbstractSocket.SocketState.ConnectedState
+        with (
+            patch.object(self.window.connection, "socket", sock),
+            patch.object(stream, "set_status") as status,
+        ):
+            self.window.connection.changed.emit()
+            status.assert_called_once_with("等待对方响应…", "busy")
+            self.assertEqual(self.window.notice_bar._message, "等待对方响应…")
         with patch.object(self.window.connection, "disconnect") as disconnect:
             stream.close()
             disconnect.assert_called_once()

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QTcpServer, QTcpSocket
@@ -19,7 +19,6 @@ from backend.media.video.codec.probe import (
 from backend.platform import detect
 
 from . import settings as user_settings
-from .access import DesktopIdentity, DesktopTLS, OwnerCheck
 from .error_report import remote_details, remote_message, save_error
 from .service import HostSettings, SessionService, ViewerSettings
 from .settings import PICTURE_KEYS, picture_settings, saved_picture, stream_fields
@@ -28,6 +27,18 @@ from .wire import SESSION_PROTOCOL, encode_session, session_messages, valid_id
 PROTOCOL = SESSION_PROTOCOL
 SESSION_PORT = 49321
 TIMEOUT_S = 30.0
+SHARE_TIMEOUT_S = 25.0
+
+
+@dataclass(frozen=True, eq=False)
+class ShareRequest:
+    """A local, single-use decision for one inbound socket, never a wire credential."""
+
+    socket: QTcpSocket
+    visitor: str
+    session: str
+    control: bool
+    can_control: bool
 
 
 class DesktopConnection(QObject):
@@ -41,6 +52,8 @@ class DesktopConnection(QObject):
     capabilities_changed = Signal()
     capture_changed = Signal()
     codec_selection_required = Signal()
+    approval_requested = Signal(object)
+    share_warning = Signal(str)
 
     def __init__(
         self,
@@ -67,12 +80,11 @@ class DesktopConnection(QObject):
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
         self._picture_seq = 0
         self._mobile_answered = False
-        self.credentials = DesktopIdentity(user_settings.data_dir())
-        self._owner_check: OwnerCheck | None = None
-        self._tls = None
         self._visitor = ""
+        self.pending_share: ShareRequest | None = None
+        self._remember_share = self._automatic_share = False
+        self._ready_sent = False
         self._share_allowed = False
-        self._incoming_format = None
         self._portal = None
         self._control_granted = False
         self._peer: dict = {}
@@ -121,7 +133,7 @@ class DesktopConnection(QObject):
         if hasattr(service, "rtc_signal"):
             service.rtc_signal.connect(
                 lambda value: self._send("rtc", description=value)
-                if self.phase not in {"idle", "stopping"}
+                if self.phase in {"preparing", "receiving", "active"}
                 else None
             )
         if hasattr(service, "refresh_codecs"):
@@ -394,8 +406,6 @@ class DesktopConnection(QObject):
             self._timer.stop()
 
     def _attach(self, sock: QTcpSocket, role: str) -> None:
-        self._tls = None
-        self._incoming_format = None
         self._mobile = False
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
         self._picture_seq = 0
@@ -481,8 +491,6 @@ class DesktopConnection(QObject):
             return
         self._clear_failure()
         try:
-            if peer.get("desktop_tls") is not True:
-                raise ValueError("对方不支持加密连接，无法共享桌面")
             viewer = user_settings.for_device(viewer, str(peer["id"]))
             picture = saved_picture(viewer)
             port = int(peer["session_port"])
@@ -492,15 +500,6 @@ class DesktopConnection(QObject):
             self._report(exc)
             self.error.emit(str(exc))
             return
-        if self.credentials.managed is None:
-            # Discovery can suggest a path, never the authorization decision.
-            for route in peer.get("addresses", ()):
-                if str(route.get("interface", "")).lower() in (
-                    "tailscale",
-                    "tailscale0",
-                ) and route.get("ip"):
-                    peer = dict(peer, ip=route["ip"])
-                    break
         self._peer, self._viewer = dict(peer), replace(viewer)
         self._picture, self._previous, self._control = picture, None, control
         if hasattr(self.service, "refresh_codecs"):
@@ -522,17 +521,13 @@ class DesktopConnection(QObject):
 
         def connected():
             if sock is self.socket and self.phase == "connecting":
-                try:
-                    self._tls = DesktopTLS(self.credentials, server=False, target=self._peer["id"])
-                    self._tls.receive(sock, b"")
-                except Exception:
-                    self._fail("无法初始化加密连接，请检查本机身份文件和系统时间", notify=False)
+                self._send_request()
 
         sock.connected.connect(connected)
         sock.connectToHost(peer["ip"], port)
 
     def _send_request(self):
-        self._update_viewer_control(self._control and self._tls.mode == "control")
+        self._update_viewer_control(self._control)
         self._send(
             "request",
             target=self._peer["id"],
@@ -542,6 +537,16 @@ class DesktopConnection(QObject):
             capture_selection=hasattr(self.service, "update_live"),
             transport="webrtc",
             live_settings=hasattr(self.service, "update_live"),
+        )
+        self.changed.emit()
+
+    @property
+    def waiting_for_share(self) -> bool:
+        return (
+            self.role == "viewer"
+            and self.phase == "connecting"
+            and self.socket is not None
+            and self.socket.state() == QAbstractSocket.SocketState.ConnectedState
         )
 
     _encode = staticmethod(encode_session)
@@ -560,74 +565,13 @@ class DesktopConnection(QObject):
             if self._mobile and self._visitor:
                 values.setdefault("target", self._visitor)
             data = self._encode(kind, id=self.identity, session=self._session_id, **values)
-            if self._tls is None:
-                self.socket.write(data)
-            elif self._tls.established and self._tls.mode:
-                self._tls.send(self.socket, data)
-
-    def _receive(self, sock, data):
-        if self.role == "host" and self._incoming_format is None and data:
-            # Select exactly once, even when the first TLS record or JSON line is fragmented.
-            self._incoming_format = "tls" if data[0] == 0x16 else "json"
-            if self._incoming_format == "tls":
-                self._tls = DesktopTLS(self.credentials, server=True)
-        if self._tls is None:
-            return data
-        starting = not self._tls.established
-        if self.role == "viewer" and starting and self._incoming_format is None and data:
-            # A busy listener closes before TLS. Only its exact rejection is valid here.
-            if self._buffer or data.startswith(b"{"):
-                self._buffer.extend(data)
-                busy = self._encode("error", message="设备正在使用中")
-                if not busy.startswith(self._buffer):
-                    raise ValueError("无效的握手前响应")
-                if self._buffer == busy:
-                    self._buffer.clear()
-                    return busy
-                return b""
-            self._incoming_format = "tls"
-        plain = self._tls.receive(sock, data)
-        if starting and self._tls.established:
-            if not self._tls.managed:
-                check = self._owner_check = OwnerCheck(sock)
-                check.checked.connect(lambda ok: self._owner_checked(sock, check, ok, plain))
-                check.verify()
-                return b""
-            if self.role == "viewer":
-                self._send_request()
-                self.changed.emit()
-        return plain
-
-    def _owner_checked(self, sock: QTcpSocket, check: OwnerCheck, ok: bool, plain: bytes) -> None:
-        if self.socket is not sock or self._owner_check is not check or self.phase != "connecting":
-            return
-        self._owner_check = None
-        if not ok or sock.state() != QAbstractSocket.SocketState.ConnectedState:
-            self._fail("无法验证连接双方属于同一设备所有者，请检查当前网络或受管证书", notify=False)
-            return
-        allow_input = self.host.allow_inject if self.role == "host" else self._control
-        self._tls.mode = "control" if allow_input else "view"
-        if self.role == "viewer":
-            self._send_request()
-            self.changed.emit()
-        self._consume(sock, plain)
-        if self.socket is sock and sock.bytesAvailable():
-            self._read()
+            self.socket.write(data)
 
     def _read(self) -> None:
         sock = self.socket
-        if sock is None or self._owner_check is not None:
+        if sock is None:
             return
-        try:
-            data = self._receive(sock, bytes(sock.readAll()))
-        except Exception as exc:
-            detail = (
-                str(exc)
-                if isinstance(exc, ValueError) and str(exc).startswith(("被控端身份", "主控端证书"))
-                else "加密连接失败，请核对设备身份和系统时间"
-            )
-            self._fail(detail, notify=False)
-            return
+        data = bytes(sock.readAll())
         if data and self.socket is sock:
             self._consume(sock, data)
 
@@ -642,6 +586,66 @@ class DesktopConnection(QObject):
             self._report(exc)
             self._fail(str(exc))
 
+    def _request_share(self, sock: QTcpSocket) -> None:
+        # Only a fully validated request reaches the local allowlist. Discovery is not consent.
+        saved = user_settings.load_share_allowlist().get(self._visitor)
+        self._started = time.monotonic()
+        if saved == "control" or (saved == "view" and not self._control):
+            self._automatic_share = True
+            self._open_share(saved)
+            return
+        request = ShareRequest(
+            sock,
+            self._visitor,
+            self._session_id,
+            self._control,
+            self._control and self.host.allow_inject and detect().portal_mode != "view",
+        )
+        self.phase = "authorizing"
+        self.pending_share = request
+        self.changed.emit()
+        if self.pending_share is request:
+            self.approval_requested.emit(request)
+
+    def answer_share(self, request: ShareRequest, choice: str, *, remember: bool = False) -> None:
+        if (
+            self.pending_share is not request
+            or self.phase != "authorizing"
+            or self.role != "host"
+            or self.socket is not request.socket
+            or self._visitor != request.visitor
+            or self._session_id != request.session
+            or self._closing
+            or self._remote_close_pending
+            or request.socket.state() != QAbstractSocket.SocketState.ConnectedState
+        ):
+            return
+        self.pending_share = None
+        if time.monotonic() - self._started >= SHARE_TIMEOUT_S:
+            self._reject_share("被控端 Elink 确认超时")
+        elif self.service.running:
+            self._reject_share("设备正在使用中")
+        elif choice not in ("view", "control") or "host" not in detect().desktop_roles:
+            self._reject_share("被控端未允许共享桌面")
+        else:
+            self._remember_share = remember
+            try:
+                self._open_share(choice if request.can_control else "view")
+            except Exception as exc:
+                self._fail(str(exc))
+
+    def _reject_share(self, message: str) -> None:
+        self._send("error", message=message)
+        self._finish_signaling_only()
+
+    def clear_share_allowlist(self) -> bool:
+        if not user_settings.clear_share_allowlist():
+            return False
+        self._remember_share = False
+        if self._automatic_share and self.role == "host":
+            self.disconnect()
+        return True
+
     def _open_share(self, mode: str) -> None:
         portal_mode = detect().portal_mode
         self._control_granted = (
@@ -652,7 +656,7 @@ class DesktopConnection(QObject):
             return
         from backend.media.video.capture.linux.portal import PortalSession
 
-        self._started = time.monotonic()
+        # The Elink prompt and the system portal share one deadline.
         self._portal = PortalSession(self._control_granted)
         self.phase = "portal"
         self.changed.emit()
@@ -677,6 +681,22 @@ class DesktopConnection(QObject):
 
     def _message(self, message: dict) -> None:
         kind = message.get("kind")
+        if (
+            self.role == "host"
+            and self.phase == "connecting"
+            and kind in ("probe", "request")
+            and self.service.running
+        ):
+            # Media may have started independently since accept(). Only close this socket.
+            if (
+                message.get("target") == self.identity
+                and valid_id(message.get("id"))
+                and valid_id(message.get("session"))
+            ):
+                self._session_id = message["session"]
+                self._send("error", target=message["id"], message="设备正在使用中")
+            self._finish_signaling_only()
+            return
         if kind == "secure" and self.phase == "connecting":
             raise ValueError("不支持此连接扩展，请从设备列表重新发起普通连接")
         if self.phase == "probing":
@@ -688,7 +708,7 @@ class DesktopConnection(QObject):
             ):
                 raise ValueError("连接验证已失效")
             self._send("bye_ack", target=self._probe_peer)
-            self._finish_probe()
+            self._finish_signaling_only()
             return
         if kind == "probe":
             if self.phase != "connecting":
@@ -696,7 +716,6 @@ class DesktopConnection(QObject):
             if (
                 self.role != "host"
                 or "host" not in detect().desktop_roles
-                or self.service.running
                 or message.get("target") != self.identity
                 or not valid_id(message.get("id"))
                 or not valid_id(message.get("session"))
@@ -714,6 +733,8 @@ class DesktopConnection(QObject):
             or message.get("target") != self.identity
         ):
             raise ValueError("移动会话标识不匹配")
+        if self.phase in {"authorizing", "portal"} and kind not in {"ping", "pong", "bye", "error"}:
+            return
         if self._mobile:
             if kind == "mobile_picture" and self._mobile_picture:
                 if (
@@ -808,9 +829,7 @@ class DesktopConnection(QObject):
         if kind == "error":
             self._remote_failure(message)
             self._fail(str(message.get("message", "连接失败")), notify=False)
-        elif (
-            kind == "remembered" and self.role == "viewer" and self.phase == "active" and self._tls
-        ):
+        elif kind == "remembered" and self.role == "viewer" and self.phase == "active":
             if message.get("id") != self._peer["id"] or message.get("session") != self._session_id:
                 raise ValueError("旧版授权回执与当前会话不匹配")
             # A legacy receipt cannot create or expand a local permission.
@@ -836,13 +855,18 @@ class DesktopConnection(QObject):
                     stats.extra["rtt_sampled_at"] = time.monotonic()
                 self._ping_token = None
         elif kind == "bye":
+            if self.phase == "authorizing":
+                self._send("bye_ack")
+                self._finish_signaling_only()
+                return
             self._pending_action = None
             self.phase = "stopping"
             self._started = time.monotonic()
             self._send("bye_ack")
             self._complete_disconnect()
         elif self.role == "host" and kind == "request" and self.phase == "connecting":
-            if message.get("target") != self.identity or not message.get("id"):
+            sender = message.get("id")
+            if not sender or sender == self.identity or message.get("target") != self.identity:
                 raise ValueError("目标设备不匹配")
             self._live_enabled = message.get("live_settings") is True and hasattr(
                 self.service, "update_live"
@@ -852,14 +876,12 @@ class DesktopConnection(QObject):
                 mobile
                 and not (
                     detect().is_windows
-                    and self._tls
-                    and self._tls.established
                     and message.get("codec_selection") is True
                     and hasattr(self.service, "refresh_codecs")
                     and not self._live_enabled
                 )
             ):
-                raise ValueError("移动会话需要加密连接与编解码协商")
+                raise ValueError("移动会话需要编解码协商")
             for feature in ("mobile_touch_v1", "mobile_picture_v1"):
                 value = message.get(feature, False)
                 if type(value) is not bool or (value and not mobile):
@@ -882,7 +904,7 @@ class DesktopConnection(QObject):
             if (
                 "host" not in detect().desktop_roles
                 or not valid_id(message.get("session"))
-                or not valid_id(message["id"])
+                or not valid_id(sender)
                 or self.socket is None
             ):
                 raise ValueError("当前桌面无法接受该共享请求")
@@ -903,14 +925,8 @@ class DesktopConnection(QObject):
                     if choices_for is not None
                     else tuple(getattr(self.service, "capture_backends", ()))
                 )
-            self._visitor = message["id"]
-            if not self._tls or not self._tls.established:
-                raise ValueError("桌面共享需要加密连接，请检查两端版本")
-            if mobile and not self._tls.managed:
-                raise ValueError("移动会话需要受管设备证书")
-            if self._tls.mode not in ("view", "control"):
-                raise ValueError("无法验证主控端身份和访问范围")
-            self._open_share(self._tls.mode)
+            self._visitor = sender
+            self._request_share(self.socket)
         elif (
             kind == "capabilities"
             and self.role == "viewer"
@@ -1157,6 +1173,16 @@ class DesktopConnection(QObject):
             self.connected.emit(self._viewer)
             self.changed.emit()
         elif self.role == "host" and kind == "active" and self.phase == "preparing":
+            # Codec negotiation identifies a specific attempt; legacy sessions have no revision.
+            if self._codec_enabled and type(message.get("revision")) is not int:
+                return
+            if (
+                not self._ready_sent
+                or message.get("id") != self._visitor
+                or message.get("target", self.identity) != self.identity
+                or message.get("session") != self._session_id
+            ):
+                raise ValueError("首帧确认与当前共享请求不匹配")
             if self._mobile and not self._mobile_answered:
                 raise ValueError("移动端尚未完成 WebRTC 应答")
             self.phase = "active"
@@ -1166,7 +1192,14 @@ class DesktopConnection(QObject):
             self._previous = None
             self._prior_selection = None
             self._clear_failure()
+            saved = True
+            if self._remember_share:
+                self._remember_share = False
+                mode = "control" if self._control_granted else "view"
+                saved = user_settings.remember_share(self._visitor, mode)
             self.changed.emit()
+            if not saved:
+                self.share_warning.emit("本次已允许，未能记住此设备")
         elif self.role == "host" and kind == "configure" and self.phase == "active":
             self._clear_failure()
             try:
@@ -1238,6 +1271,7 @@ class DesktopConnection(QObject):
         if not self._share_allowed or (self._control and not self._control_granted):
             raise ValueError("未获本机共享授权")
         self._mobile_answered = False
+        self._ready_sent = False
         self.phase = "preparing"
         self._started = time.monotonic()
         settings = replace(
@@ -1320,6 +1354,7 @@ class DesktopConnection(QObject):
                     else {}
                 ),
             )
+            self._ready_sent = True
 
     def frame_presented(self, _frame) -> None:
         if self.role == "viewer" and self.phase == "receiving":
@@ -1651,8 +1686,11 @@ class DesktopConnection(QObject):
             action, self._pending_action = self._pending_action, None
             action()
         now = time.monotonic()
-        if self.phase == "portal" and now - self._started >= 25:
-            self._fail("Wayland 系统共享授权超时")
+        if self.phase in {"authorizing", "portal"} and now - self._started >= SHARE_TIMEOUT_S:
+            if self.phase == "authorizing":
+                self._reject_share("被控端 Elink 确认超时")
+            else:
+                self._fail("Wayland 系统共享授权超时")
             return
         if self._portal is not None:
             try:
@@ -1663,7 +1701,7 @@ class DesktopConnection(QObject):
                 return
         if self.phase == "probing":
             if now - self._started > 5:
-                self._finish_probe()
+                self._finish_signaling_only()
             return
         if self.phase == "stopping":
             if self.socket is not None and now >= self._stop_deadline:
@@ -1706,13 +1744,15 @@ class DesktopConnection(QObject):
                 self._ping_token = now
                 self._send("ping", token=now)
 
-    def _finish_probe(self) -> None:
+    def _finish_signaling_only(self) -> None:
         self.phase, self.role, self._session_id, self._probe_peer = "idle", "", "", ""
         self._buffer.clear()
         self._release_socket()
         self.changed.emit()
 
     def _end_share(self):
+        self.pending_share = None
+        self._remember_share = self._automatic_share = False
         self._share_allowed = False
         if self._mobile and self._control_granted:
             self.service.set_host_control(False)
@@ -1726,8 +1766,11 @@ class DesktopConnection(QObject):
 
     def disconnect(self) -> None:
         self._end_share()
-        if self.phase == "probing":
-            self._finish_probe()
+        # A rejected or malformed initial message does not own a separately started stream.
+        if self.phase in {"probing", "authorizing"} or (
+            self.phase == "connecting" and self.role == "host" and self.service.running
+        ):
+            self._finish_signaling_only()
             return
         self._live = None
         self._live_committing = False
@@ -1749,9 +1792,6 @@ class DesktopConnection(QObject):
             # Let the host see bye before closing the viewer's WebRTC channel.
             # Capture on a disconnecting host must still stop immediately.
             expect_stop(stop_media=self.role != "viewer")
-        if self._tls is not None and (not self._tls.established or not self._tls.mode):
-            self._complete_disconnect()
-            return
         self._send("bye")
         if self.socket is None or not self._session_id:
             self._complete_disconnect()
@@ -1769,13 +1809,13 @@ class DesktopConnection(QObject):
         self.changed.emit()
 
     def _release_socket(self) -> None:
+        self.pending_share = None
+        self._remember_share = self._automatic_share = False
+        self._visitor = ""
         self._mobile = self._mobile_answered = False
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
         self._picture_seq = 0
-        check, self._owner_check = self._owner_check, None
-        if check is not None:
-            check.kill()
-        self._tls = None
+        self._buffer.clear()
         sock, self.socket = self.socket, None
         if sock is not None:
             sock.disconnectFromHost()
@@ -1787,7 +1827,7 @@ class DesktopConnection(QObject):
     def _disconnected(self, sock: QTcpSocket) -> None:
         if sock is self.socket:
             if self.phase == "probing":
-                self._finish_probe()
+                self._finish_signaling_only()
                 return
             if self.phase == "stopping":
                 self._complete_disconnect()

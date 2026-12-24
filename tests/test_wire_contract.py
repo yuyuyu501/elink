@@ -16,6 +16,37 @@ class WireTests(unittest.TestCase):
         self.assertTrue(wire.valid_discovery(message))
         self.assertFalse(wire.valid_discovery(dict(message, busy="false")))
 
+    def test_busy_is_optional_but_must_be_boolean(self):
+        ad = CASES["mobile"]["announcement"].copy()
+        ad.pop("busy")
+        self.assertTrue(wire.valid_discovery(ad))
+        for value in (True, False):
+            msg = wire.decode_discovery(wire.discovery_bytes(dict(ad, busy=value)))
+            self.assertIs(msg["busy"], value)
+        for value in (None, 1, "false"):
+            self.assertFalse(wire.valid_discovery(dict(ad, busy=value)))
+
+    def test_mobile_frame_identifiers_and_field_types(self):
+        for key in ("request", "ready"):
+            message = CASES["mobile"][key]
+            invalid = [
+                ("proto", "elink-session-v2"),
+                ("kind", " "),
+                ("target", message["id"]),
+                ("id", "bad"),
+                ("session", None),
+                ("mobile_session_v1", 1),
+                ("revision", False),
+                ("revision", "0"),
+                ("control", "false"),
+            ]
+            if key == "request":
+                invalid.append(("revision", 1))
+            for field, value in invalid:
+                with self.subTest(key=key, field=field, value=value), self.assertRaises(ValueError):
+                    data = json.dumps({**message, field: value}).encode() + b"\n"
+                    list(wire.session_messages(bytearray(), data))
+
     def test_discovery(self):
         for case in CASES["discovery"]:
             payload = wire.discovery_bytes(case["message"])
@@ -34,10 +65,6 @@ class WireTests(unittest.TestCase):
             self.assertNotIn("pinned", cases[key])
             self.assertIs(cases["legacy_" + key]["pinned"], False)
         self.assertTrue(wire.valid_discovery(cases["announcement"]))
-        self.assertFalse(cases["announcement"].get("mobile_owner_v1", False))
-        owner = wire.decode_discovery(wire.discovery_bytes(cases["owner_announcement"]))
-        self.assertIs(owner["mobile_owner_v1"], True)
-        self.assertTrue(wire.valid_discovery(dict(owner, mobile_owner_v1=False)))
         self.assertFalse(wire.valid_discovery(dict(cases["announcement"], mobile_session_v1=1)))
         for message in cases.values():
             if isinstance(message, dict) and message.get("proto") == wire.SESSION_PROTOCOL:

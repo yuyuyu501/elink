@@ -21,11 +21,10 @@ from PySide6.QtNetwork import QAbstractSocket, QNetworkProxy, QNetworkProxyFacto
 from PySide6.QtWidgets import QApplication
 
 from backend.platform import Platform, PlatformInfo
-from frontend.desktop.access import OwnerCheck, same_owner
+from frontend.desktop import settings as user_settings
 from frontend.desktop.connection import PROTOCOL, DesktopConnection, picture_settings
 from frontend.desktop.service import HostSettings, ViewerSettings
 from frontend.desktop.settings import UiSettings, _merge
-from scripts.benchmark_remote import isolated_identities
 
 APP = QApplication.instance() or QApplication([])
 
@@ -109,16 +108,24 @@ class ConnectionTests(unittest.TestCase):
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
         self.viewer = DesktopConnection(self.viewer_media, "aaaaaaaa", HostSettings())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.host.credentials, self.viewer.credentials = isolated_identities(
-            self.root, self.host.identity, "control"
-        )
+        self.enterContext(patch.dict(os.environ, ELINK_DATA_DIR=str(self.root)))
+        self.prompts = []
+        self.choice = "control"
+        self.remember = False
+
+        def decide(request):
+            self.prompts.append(request)
+            if self.choice is not None:
+                self.host.answer_share(request, self.choice, remember=self.remember)
+
+        self.decide = decide
+        self.host.approval_requested.connect(decide)
         self.assertTrue(self.host.start(0))
         self.assertTrue(self.viewer.start(0))
         self.peer = {
             "id": "host",
             "ip": "127.0.0.1",
             "session_port": self.host.server.serverPort(),
-            "desktop_tls": True,
         }
         self.applied, self.errors, self.modes = [], [], []
         self.viewer.picture_applied.connect(self.applied.append)
@@ -151,10 +158,19 @@ class ConnectionTests(unittest.TestCase):
         self.viewer.disconnect()
         wait_until(lambda: self.host.phase == self.viewer.phase == "idle")
 
-    def test_first_session_and_reconnect_need_no_interaction_or_writes(self):
+    def pending_request(self, control=True):
+        self.choice = None
+        self.viewer.connect_peer(self.peer, ViewerSettings(), control)
+        wait_until(lambda: self.host.pending_share is not None)
+        self.assertTrue(self.viewer.waiting_for_share)
+        self.assertEqual(self.host.phase, "authorizing")
+        self.assertIs(self.prompts[-1], self.host.pending_share)
+        return self.host.pending_share
+
+    def test_each_session_needs_confirmation_until_remembered_and_ignores_legacy_files(self):
         phases = []
         self.host.changed.connect(lambda: phases.append(self.host.phase))
-        old = [c.credentials.directory / "permissions" for c in (self.host, self.viewer)]
+        old = [self.root / "host" / "permissions", self.root / "viewer" / "permissions"]
         self.assertFalse(any(path.parent.exists() for path in old))
         with patch("backend.network_access.grant") as grant:
             self.connect()
@@ -163,146 +179,170 @@ class ConnectionTests(unittest.TestCase):
             self.host._send("mode", control=True)
             wait_until(lambda: bool(self.modes))
             self.hangup()
+            self.assertEqual(user_settings.load_share_allowlist(), {})
             self.assertFalse(any(path.exists() for path in old))
             old[0].parent.mkdir(parents=True)
             old[0].write_bytes(b"corrupt legacy permissions")
             self.peer["ip"] = "localhost"
+            self.remember = True
+            self.connect(False)
+            self.assertFalse(self.host_media.inject)
+            self.hangup()
+            self.assertEqual(user_settings.load_share_allowlist(), {"aaaaaaaa": "view"})
+            self.peer["ip"] = "127.0.0.1"
             self.connect(False)
             self.assertFalse(self.host_media.inject)
             self.hangup()
             grant.assert_not_called()
-        self.assertNotIn("authorizing", phases)
+        self.assertEqual(phases.count("authorizing"), 2)
+        self.assertEqual([r.control for r in self.prompts], [True, False])
         self.assertFalse(self.errors)
         self.assertEqual(old[0].read_bytes(), b"corrupt legacy permissions")
         self.assertFalse(old[1].exists())
 
-    def test_untrusted_issuer_or_missing_identity_never_starts_media(self):
-        _, other = isolated_identities(self.root / "other", self.host.identity, "control")
-        for invalid in (other.managed, self.root / "missing"):
-            with self.subTest(path=invalid), patch.object(OwnerCheck, "verify") as query:
-                self.viewer.credentials.managed = invalid
-                self.errors.clear()
-                self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-                wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == "idle")
-                self.assertFalse(self.host_media.starts or self.viewer_media.starts)
-                query.assert_not_called()
+    def test_watch_grant_prompts_for_control_and_control_does_not_expand_watch_requests(self):
+        self.choice, self.remember = "view", True
+        self.connect()
+        self.assertFalse(self.host_media.inject or self.viewer._control)
+        self.assertEqual(self.modes, [False])
+        self.assertEqual(user_settings.load_share_allowlist(), {"aaaaaaaa": "view"})
+        self.hangup()
+        self.choice = "control"
+        self.connect()
+        self.assertTrue(self.host_media.inject)
+        self.assertEqual(len(self.prompts), 2)
+        self.hangup()
+        with patch.object(user_settings, "remember_share") as save:
+            for request, enabled in ((False, True), (True, True), (True, False)):
+                self.host.host.allow_inject = enabled
+                self.connect(request)
+                self.assertEqual(self.host_media.inject, request and enabled)
+                self.hangup()
+            save.assert_not_called()
+        self.assertEqual(len(self.prompts), 2)
+        self.assertEqual(user_settings.load_share_allowlist(), {"aaaaaaaa": "control"})
+        self.viewer.identity = "bbbbbbbb"
+        self.connect(False)
+        self.assertEqual(self.prompts[-1].visitor, "bbbbbbbb")
+        self.assertEqual(len(self.prompts), 3)
 
-    def test_invalid_permission_is_not_a_grant(self):
-        self.host.credentials, self.viewer.credentials = isolated_identities(
-            self.root, self.host.identity, "unknown"
-        )
-        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-        wait_until(lambda: self.errors and self.viewer.phase == self.host.phase == "idle")
+    def test_waiting_is_busy_and_cancellation_invalidates_late_decisions(self):
+        first = self.pending_request()
+        self.assertTrue(self.host.busy and first.can_control)
+        _, rejection = self.probe_socket()
+        self.assertEqual(rejection["message"], "设备正在使用中")
+        deadline = self.host._started
+        for kind in ("request", "select", "active", "mode", "rtc", "ping"):
+            self.host._message(dict(kind=kind, session=first.session, token=1, control=True))
+        self.assertEqual(self.host._started, deadline)
+        self.assertEqual(self.prompts, [first])
         self.assertFalse(self.host_media.starts or self.viewer_media.starts)
+        self.hangup()
+        current = self.pending_request()
+        self.host.answer_share(first, "control", remember=True)
+        self.assertIs(self.host.pending_share, current)
+        self.assertFalse(self.host_media.starts)
+        self.host.host.allow_inject = False
+        self.host.answer_share(current, "control", remember=True)
+        self.host.answer_share(current, "control", remember=True)
+        wait_until(lambda: self.host.phase == self.viewer.phase == "active")
+        self.assertEqual(len(self.host_media.starts), 1)
+        self.assertFalse(self.host_media.inject or self.viewer._control)
+        self.assertEqual(user_settings.load_share_allowlist(), {"aaaaaaaa": "view"})
 
-    def test_unmanaged_loopback_does_not_grant_desktop_access(self):
-        for endpoint in (self.viewer, self.host):
-            endpoint.credentials.managed = None
-        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-        wait_until(lambda: self.errors and self.viewer.phase == self.host.phase == "idle")
-        self.assertFalse(self.host_media.starts or self.viewer_media.starts)
-        self.assertFalse(list(self.root.rglob("permissions")))
-        for endpoint in (self.viewer, self.host):
-            identity = endpoint.credentials.directory / "identity"
-            self.assertTrue(identity.is_file())
-            if sys.platform == "linux":
-                self.assertEqual(identity.stat().st_mode & 0o777, 0o600)
-
-    def test_pending_identity_cannot_start_media_or_authorize_a_new_socket(self):
-        self.viewer.credentials.managed = self.host.credentials.managed = None
-        with patch.object(OwnerCheck, "verify", autospec=True):
-            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-            wait_until(lambda: self.host._owner_check and self.viewer._owner_check)
-            check, sock = self.host._owner_check, self.host.socket
-            self.assertFalse(self.host_media.starts or self.viewer_media.starts)
-            self.viewer.disconnect()
-            wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
-            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-            wait_until(lambda: self.host._owner_check and self.viewer._owner_check)
-            self.host._owner_checked(sock, check, True, b"")
-            self.assertFalse(
-                self.host._tls.mode or self.host_media.starts or self.viewer_media.starts
-            )
-            self.host._owner_check.checked.emit(False)
-            wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
-            self.assertFalse(self.host_media.starts or self.viewer_media.starts)
-
-    def test_owner_callbacks_gate_buffered_request_and_preserve_view_mode(self):
-        # Exercise callback ordering only, not a real network ownership decision.
-        self.viewer.credentials.managed = self.host.credentials.managed = None
-        with patch.object(OwnerCheck, "verify", autospec=True):
-            for control in (True, False):
-                with self.subTest(control=control):
-                    self.viewer.connect_peer(self.peer, ViewerSettings(), control)
-                    wait_until(lambda: self.host._owner_check and self.viewer._owner_check)
-                    self.viewer._owner_check.checked.emit(True)
-                    wait_until(lambda: self.host.socket.bytesAvailable() > 0)
-                    self.assertFalse(self.host_media.running or self.viewer_media.running)
-                    self.assertFalse(self.host._share_allowed)
-                    self.host._owner_check.checked.emit(True)
-                    wait_until(lambda: self.viewer.phase == self.host.phase == "active")
-                    self.assertEqual(self.host_media.inject, control)
-                    self.hangup()
-        self.assertFalse(self.errors)
-        self.assertFalse(list(self.root.rglob("permissions")))
-
-    def test_live_identity_requires_distinct_direct_nodes_of_one_owner(self):
-        def node(address):
-            return dict(
-                ID=address,
-                UserID=7,
-                TailscaleIPs=[address],
-                AllowedIPs=[address + "/32"],
-                Online=True,
-                InNetworkMap=True,
-            )
-
-        local, remote = "100.64.1.1", "100.64.1.2"
-        status = dict(
-            BackendState="Running",
-            TUN=True,
-            Self=node(local),
-            User={"7": {"ID": 7}},
-            Peer={"n": node(remote)},
-        )
-        self.assertTrue(same_owner(status, local, remote))
-        for changed in (
-            dict(UserID=8),
-            dict(Tags=["tag:server"]),
-            dict(ShareeNode=True),
-            dict(Expired=True),
-            dict(KeyExpiry="2020-01-01T00:00:00Z"),
-            dict(Online=False),
-            dict(InNetworkMap=False),
-            dict(AllowedIPs=["100.64.1.0/24"]),
-        ):
-            with self.subTest(changed=changed):
-                self.assertFalse(
-                    same_owner(
-                        dict(status, Peer={"n": dict(node(remote), **changed)}), local, remote
-                    )
+    def test_refusal_timeout_and_late_click_do_not_change_existing_grant(self):
+        self.assertTrue(user_settings.remember_share("aaaaaaaa", "view"))
+        for action in ("deny", "tick", "late"):
+            request = self.pending_request()
+            if action != "deny":
+                self.host._started -= 25
+            if action == "tick":
+                self.host._tick()
+            else:
+                self.host.answer_share(
+                    request, "deny" if action == "deny" else "control", remember=True
                 )
-        for invalid in (
-            dict(BackendState="Stopped"),
-            dict(TUN=False),
-            dict(Peer={}),
-            dict(Self=node(remote)),
-        ):
-            self.assertFalse(same_owner(dict(status, **invalid), local, remote))
-        self.assertFalse(same_owner(status, remote, local))
-        self.assertFalse(same_owner(status, local, local))
-        for broken in ({}, None, dict(status, User={}), dict(status, Peer={"n": None})):
-            self.assertFalse(same_owner(broken, local, remote))
+            wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
+            self.assertEqual(
+                self.errors.pop(),
+                "被控端未允许共享桌面" if action == "deny" else "被控端 Elink 确认超时",
+            )
+            self.assertFalse(self.host_media.starts or self.viewer_media.starts)
+            self.assertEqual(user_settings.load_share_allowlist(), {"aaaaaaaa": "view"})
+
+    def test_pending_disconnect_and_separate_media_do_not_grant_access(self):
+        request = self.pending_request()
+        self.viewer.socket.abort()
+        wait_until(lambda: self.host.phase == self.viewer.phase == "idle")
+        self.host.answer_share(request, "control", remember=True)
+        self.assertFalse(self.host_media.starts)
+        request = self.pending_request()
+        self.host_media.running = True
+        self.host.answer_share(request, "control", remember=True)
+        wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
+        self.assertTrue(self.host_media.running)
+        self.assertFalse(self.host_media.expected_stop or self.host_media.starts)
+        self.assertEqual(user_settings.load_share_allowlist(), {})
+
+    def test_first_frame_required_and_clearing_cancels_pending_save(self):
+        self.remember = True
+        with patch.object(self.viewer, "_send", wraps=self.viewer._send) as send:
+            self.viewer_media.frame_ready.disconnect(self.viewer.frame_presented)
+            self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+            wait_until(lambda: self.viewer.phase == "receiving")
+            self.assertEqual(user_settings.load_share_allowlist(), {})
+            self.assertFalse(any(call.args[0] == "active" for call in send.call_args_list))
+            with self.assertRaisesRegex(ValueError, "首帧确认"):
+                self.host._message(
+                    dict(kind="active", id="bbbbbbbb", session=self.host._session_id)
+                )
+            self.assertTrue(self.host.clear_share_allowlist())
+            self.viewer.frame_presented(None)
+            wait_until(lambda: self.host.phase == "active")
+        self.assertEqual(user_settings.load_share_allowlist(), {})
+        self.hangup()
+        self.host_media.fail_next = True
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == "idle")
+        self.assertEqual(user_settings.load_share_allowlist(), {})
+
+    def test_failed_save_warns_once_and_does_not_cache_permission(self):
+        self.remember = True
+        warnings = []
+        self.host.share_warning.connect(warnings.append)
+        with patch.object(user_settings, "remember_share", return_value=False) as save:
+            self.connect()
+            self.viewer.configure({"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000})
+            wait_until(lambda: len(self.applied) == 2 and self.host.phase == "active")
+            save.assert_called_once_with("aaaaaaaa", "control")
+        self.assertEqual(warnings, ["本次已允许，未能记住此设备"])
+        self.hangup()
+        self.pending_request()
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_clear_ends_automatic_but_not_manually_approved_session(self):
+        self.remember = True
+        self.connect()
+        self.assertTrue(self.host.clear_share_allowlist())
+        self.assertEqual(self.host.phase, "active")
+        self.hangup()
+        self.connect()
+        self.hangup()
+        self.connect()
+        self.assertEqual(len(self.prompts), 2)
+        with patch.object(user_settings, "clear_share_allowlist", return_value=False):
+            self.assertFalse(self.host.clear_share_allowlist())
+            self.assertEqual(self.host.phase, "active")
+        self.assertTrue(self.host.clear_share_allowlist())
+        wait_until(lambda: self.viewer.phase == self.host.phase == "idle")
+        self.pending_request()
+        self.assertEqual(len(self.prompts), 3)
 
     def test_view_only_and_disabled_input_cannot_be_upgraded(self):
-        for limit in ("certificate", "input"):
+        for limit in ("watch", "input"):
             with self.subTest(limit=limit):
-                mode = "view" if limit == "certificate" else "control"
-                self.host.credentials, self.viewer.credentials = isolated_identities(
-                    self.root, self.host.identity, mode
-                )
                 self.host.host.allow_inject = limit != "input"
-                self.connect(True)
+                self.connect(limit == "input")
                 self.assertFalse(self.host_media.inject or self.viewer._control)
                 self.assertFalse(self.viewer_media.starts[-1].control_enabled)
                 self.viewer._send("mode", control=True)
@@ -311,40 +351,11 @@ class ConnectionTests(unittest.TestCase):
                 self.assertFalse(self.modes[-1] or self.host_media.inject)
                 self.hangup()
 
-    def test_legacy_discovery_never_falls_back_to_cleartext(self):
-        with patch.object(QTcpSocket, "connectToHost") as connect:
-            for advertised in (False, None, "true"):
-                self.viewer.connect_peer(
-                    dict(self.peer, desktop_tls=advertised), ViewerSettings(), True
-                )
-                self.assertIn("加密连接", self.errors[-1])
-                self.assertFalse(self.viewer.busy)
-            connect.assert_not_called()
-
-    def test_plaintext_request_is_rejected_even_for_a_known_device_id(self):
-        sock = QTcpSocket()
-        self.addCleanup(sock.abort)
-        sock.connectToHost("127.0.0.1", self.peer["session_port"])
-        self.assertTrue(sock.waitForConnected(1000))
-        sock.write(
-            self.host._encode(
-                "request",
-                id=self.viewer.identity,
-                target=self.host.identity,
-                session="cccccccc",
-                control=True,
-                transport="webrtc",
-                picture=dict(width=1280, height=720, fps=30, bitrate_kbps=4000),
-            )
-        )
-        wait_until(sock.canReadLine)
-        reply = json.loads(bytes(sock.readLine()))
-        self.assertEqual(reply["kind"], "error")
-        self.assertIn("加密连接", reply["message"])
-        self.assertFalse(self.host_media.starts)
-
     def test_probe_is_signaling_only_and_releases_immediately(self):
-        client, ack = self.probe_socket()
+        with patch.object(user_settings, "load_share_allowlist") as read:
+            client, ack = self.probe_socket()
+            read.assert_not_called()
+        self.assertFalse(self.prompts)
         self.assertEqual(ack["kind"], "probe_ack")
         self.assertEqual((ack["target"], ack["session"]), ("bbbbbbbb", "cccccccc"))
         self.assertIn("host", ack["roles"])
@@ -488,18 +499,11 @@ class ConnectionTests(unittest.TestCase):
         self.assertFalse(self.host_media.inject)
         self.assertEqual(len(self.host_media.starts), 1)
 
-    def test_revoked_permission_is_checked_again_on_reconnect(self):
+    def test_input_switch_is_checked_again_on_reconnect(self):
         self.connect()
+        self.assertTrue(self.host_media.inject)
         self.hangup()
-        replacement, _ = isolated_identities(self.root / "rotated", self.host.identity, "control")
-        self.host.credentials = replacement
-        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
-        wait_until(lambda: self.errors and self.host.phase == self.viewer.phase == "idle")
-        self.assertFalse(self.host_media.running)
-        self.assertEqual(len(self.host_media.starts), 1)
-        self.host.credentials, self.viewer.credentials = isolated_identities(
-            self.root, self.host.identity, "view"
-        )
+        self.host.host.allow_inject = False
         self.connect()
         self.assertFalse(self.host_media.inject)
 
@@ -724,28 +728,60 @@ class ConnectionTests(unittest.TestCase):
         self.assertTrue(self.viewer.fault_id or self.host.fault_id)
 
     def test_wrong_target_is_rejected_without_starting_media(self):
-        self.viewer.connect_peer({**self.peer, "id": "wrong"}, ViewerSettings(), True)
-        wait_until(lambda: bool(self.errors))
+        with patch.object(user_settings, "load_share_allowlist") as read:
+            self.viewer.connect_peer({**self.peer, "id": "wrong"}, ViewerSettings(), True)
+            wait_until(lambda: bool(self.errors))
+            read.assert_not_called()
         self.assertFalse(self.host_media.starts)
 
     def test_busy_host_rejects_second_connection(self):
         self.connect()
+        active_socket = self.host.socket
         other = DesktopConnection(Media(), "other", HostSettings())
         errors = []
         other.error.connect(errors.append)
         try:
             other.connect_peer(self.peer, ViewerSettings(), True)
             wait_until(lambda: bool(errors))
+            self.assertIn("设备正在使用中", errors)
+            self.assertIs(self.host.socket, active_socket)
+            self.assertEqual(self.host.phase, "active")
+            self.assertTrue(self.host_media.running)
             self.assertEqual(len(self.host_media.starts), 1)
         finally:
             other.close()
             other.deleteLater()
 
+    def test_media_becoming_busy_after_accept_rejects_only_the_pending_request(self):
+        with patch.object(self.viewer, "_send_request") as send:
+            self.viewer.connect_peer(self.peer, ViewerSettings(), False)
+            wait_until(lambda: send.called)
+        self.host_media.running = True
+        self.viewer._send_request()
+        wait_until(lambda: self.errors or self.host_media.starts)
+        self.assertIn("设备正在使用中", self.errors)
+        self.assertTrue(self.host_media.running)
+        self.assertFalse(self.host_media.expected_stop or self.host_media.starts)
+        self.assertIsNone(self.host.socket)
+        self.assertEqual(self.host.phase, "idle")
+
+    def test_malformed_frame_after_accept_does_not_stop_a_separate_stream(self):
+        client = QTcpSocket()
+        client.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
+        self.addCleanup(client.abort)
+        client.connectToHost("127.0.0.1", self.peer["session_port"])
+        wait_until(lambda: self.host.phase == "connecting")
+        self.host_media.running = True
+        client.write(b"{}\n")
+        wait_until(lambda: self.host.socket is None)
+        self.assertTrue(self.host_media.running)
+        self.assertFalse(self.host_media.expected_stop or self.host_media.starts)
+
     def test_fragmented_request_and_invalid_message_cleanup(self):
         with patch.object(self.viewer, "_send_request") as send:
             self.viewer.connect_peer(self.peer, ViewerSettings(), False)
             wait_until(lambda: send.called)
-        sock, tls = self.viewer.socket, self.viewer._tls
+        sock = self.viewer.socket
         payload = self.viewer._encode(
             "request",
             id=self.viewer.identity,
@@ -755,12 +791,12 @@ class ConnectionTests(unittest.TestCase):
             transport="webrtc",
             picture={"width": 1280, "height": 720, "fps": 30, "bitrate_kbps": 4000},
         )
-        tls.send(sock, payload[:18])
+        sock.write(payload[:18])
         wait_until(lambda: bool(self.host._buffer))
         self.assertFalse(self.host_media.starts)
-        tls.send(sock, payload[18:])
+        sock.write(payload[18:])
         wait_until(lambda: bool(self.host_media.starts))
-        tls.send(sock, b"not json\n")
+        sock.write(b"not json\n")
         wait_until(lambda: self.host.phase == "idle")
         self.assertFalse(self.host_media.running)
 
@@ -782,6 +818,7 @@ class ConnectionTests(unittest.TestCase):
         replies = [json.loads(line) for line in bytes(sock.readAll()).splitlines()]
         reply = next(item for item in replies if item["kind"] == "error")
         self.assertIn("WebRTC", reply["message"])
+        self.assertFalse(self.prompts)
         self.assertFalse(self.host_media.starts)
         sock.abort()
 
@@ -991,7 +1028,7 @@ class CodecConnectionTests(unittest.TestCase):
         with patch(f"{__name__}.Media", CapableMedia):
             ConnectionTests.setUp(self)
 
-    def mobile_request(self, kind="request", *, scope="control", legacy=None, managed=True):
+    def mobile_request(self, kind="request", *, legacy=None):
         path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
         samples = json.loads(path.read_text(encoding="utf-8"))["mobile"]
         self.host.identity = "aaaaaaaa"
@@ -1000,16 +1037,18 @@ class CodecConnectionTests(unittest.TestCase):
         client.connectToHost("127.0.0.1", self.peer["session_port"])
         self.addCleanup(client.abort)
         wait_until(lambda: self.host.phase == "connecting")
-        with self.assertRaises(ValueError):
-            self.host._message(samples[kind])
-        self.enterContext(
-            patch.object(
-                self.host, "_tls", unittest.mock.Mock(established=True, mode=scope, managed=managed)
-            )
-        )
         sent = self.enterContext(patch.object(self.host, "_send"))
         request = samples[kind] if legacy is None else dict(samples[kind], pinned=legacy)
+        self.choice = None
         self.host._message(request)
+        self.assertEqual(self.host.phase, "authorizing")
+        self.assertEqual(len(self.prompts), 1)
+        self.host._message(request)
+        self.host._message(samples["select"])
+        self.assertEqual(len(self.prompts), 1)
+        sent.assert_not_called()
+        self.assertFalse(self.host_media.inject or self.host_media.starts)
+        self.host.answer_share(self.prompts[0], "control", remember=self.remember)
         oversized = dict(samples["select"]["picture"], fps=60)
         with self.assertRaises(ValueError):
             self.host._message(dict(samples["select"], picture=oversized))
@@ -1036,32 +1075,34 @@ class CodecConnectionTests(unittest.TestCase):
             self.assertEqual(self.host.phase, "preparing")
         with self.assertRaises(ValueError):
             self.host._message(dict(samples["active"], target="dddddddd"))
+        self.assertEqual(user_settings.load_share_allowlist(), {})
         self.host._message(samples["active"])
         self.assertEqual(self.host.phase, "active")
         return samples, ready["control"]
 
-    def test_mobile_missing_scope_fails_before_negotiation(self):
-        with self.assertRaisesRegex(ValueError, "无法验证主控端"):
-            self.mobile_request(scope="")
-        self.assertFalse(self.host_media.starts or self.host._control_granted)
-
-    def test_desktop_owner_scope_does_not_grant_a_mobile_session(self):
-        with self.assertRaisesRegex(ValueError, "移动会话需要受管设备证书"):
-            self.mobile_request(managed=False)
-        self.assertFalse(self.host_media.starts or self.host._control_granted)
-        self.assertFalse(self.host_media.inject or self.host._share_allowed)
-
-    def test_mobile_pin_alone_never_grants_access(self):
-        with self.assertRaisesRegex(ValueError, "无法验证主控端"):
-            self.mobile_request(scope=None, legacy=True)
-        self.assertFalse(self.host_media.starts or self.host._control_granted)
+    def test_mobile_request_requires_the_selected_host_and_a_distinct_sender(self):
+        path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
+        request = json.loads(path.read_text(encoding="utf-8"))["mobile"]["request"]
+        self.host.identity = request["target"]
+        self.host.role, self.host.phase = "host", "connecting"
+        for changes in ({"target": "dddddddd"}, {"id": self.host.identity}):
+            with (
+                self.subTest(changes=changes),
+                self.assertRaisesRegex(ValueError, "目标设备不匹配"),
+            ):
+                self.host._message({**request, **changes})
+            self.assertFalse(self.host._share_allowed or self.host_media.starts)
 
     def test_mobile_viewer_cannot_automatically_gain_control(self):
-        _, control = self.mobile_request(scope="view", legacy=True)
+        _, control = self.mobile_request("watch", legacy=True)
         self.assertFalse(control or self.host_media.inject)
 
     def test_mobile_first_frame_gates_control_and_revocation_is_final(self):
+        self.remember = True
         samples, control = self.mobile_request()
+        self.assertEqual(
+            user_settings.load_share_allowlist(), {samples["request"]["id"]: "control"}
+        )
         self.assertTrue(control and self.host_media.inject)
         for enabled in (False, True):
             self.host._message(dict(samples["active"], kind="mode", control=enabled))
@@ -1081,6 +1122,21 @@ class CodecConnectionTests(unittest.TestCase):
         self.host.host.allow_inject = False
         _, control = self.mobile_request()
         self.assertFalse(control or self.host._control_granted)
+
+    def test_remember_only_the_first_frame_of_the_current_codec_attempt(self):
+        self.remember = True
+        self.viewer_media.frame_ready.disconnect(self.viewer.frame_presented)
+        self.viewer.connect_peer(self.peer, ViewerSettings(), True)
+        wait_until(lambda: self.viewer.phase == "receiving")
+        active = dict(kind="active", id=self.viewer.identity, session=self.viewer._session_id)
+        self.host._message(active)
+        for revision in (0, True, self.host._revision + 1):
+            self.host._message(dict(active, revision=revision))
+        self.assertEqual(self.host.phase, "preparing")
+        self.assertFalse(user_settings.load_share_allowlist())
+        self.viewer.frame_presented(None)
+        wait_until(lambda: self.host.phase == "active")
+        self.assertEqual(user_settings.load_share_allowlist(), {self.viewer.identity: "control"})
 
     def test_initial_capability_exchange_prefers_verified_hardware(self):
         self.connect()
@@ -1173,9 +1229,7 @@ class CodecConnectionTests(unittest.TestCase):
         self.host.deleteLater()
         self.host_media = Media()
         self.host = DesktopConnection(self.host_media, "host", HostSettings())
-        self.host.credentials, self.viewer.credentials = isolated_identities(
-            self.root, self.host.identity, "control"
-        )
+        self.host.approval_requested.connect(self.decide)
         self.assertTrue(self.host.start(0))
         self.peer["session_port"] = self.host.server.serverPort()
         self.connect()

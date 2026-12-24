@@ -351,7 +351,6 @@ class DiscoveryService(QObject):
             "session_port": self._session_port if "host" in roles else 0,
             "roles": list(roles),
             "probe_only": "host" in roles and self._session_port > 0,
-            "desktop_tls": "host" in roles and self._session_port > 0,
             "mobile_session_v1": detect().is_windows and "host" in roles and self._session_port > 0,
             "busy": self._busy,
         }
@@ -384,7 +383,6 @@ class DiscoveryService(QObject):
             "busy": bool(message.get("busy")),
             "roles": message.get("roles", ["host"] if message.get("session_port") else []),
             "probe_only": message.get("probe_only", False),
-            "desktop_tls": message.get("desktop_tls") is True,
             "ip": ip,
             "interface": interface,
             "_seen": time.monotonic(),

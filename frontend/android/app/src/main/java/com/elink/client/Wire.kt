@@ -9,7 +9,7 @@ import kotlinx.serialization.json.*
 internal data class Peer(
     val id: String, val name: String, val address: String, val port: Int,
     val platform: String, val host: Boolean, val busy: Boolean, val probe: Boolean,
-    val online: Boolean = true, val mobile: Boolean = false, val mobileOwner: Boolean = false,
+    val online: Boolean = true, val mobile: Boolean = false,
     val route: DiscoveryRoute? = null
 ) {
     val unavailable: String? get() = commonError ?: if (!probe) "对端版本不支持连接验证" else null
@@ -29,6 +29,7 @@ internal object Wire {
     private const val DISCOVERY = "elink-discovery-v1"
     private const val SESSION = "elink-session-v1"
     private val idPattern = Regex("[0-9a-f]{8,64}")
+    fun validId(value: String) = idPattern.matches(value)
     fun newId() = UUID.randomUUID().toString().replace("-", "")
 
     private fun JsonElement.text() = jsonPrimitive.also { require(it.isString) }.content
@@ -60,7 +61,7 @@ internal object Wire {
         val kind = m.string("kind")
         require(kind == "announce" || kind == "query")
         val id = m.string("id")
-        require(idPattern.matches(id))
+        require(validId(id))
         val name = m.string("name")
         val platform = m["platform"]?.text().orEmpty()
         val version = m["version"]?.text().orEmpty()
@@ -76,17 +77,15 @@ internal object Wire {
         val host = if ("roles" in m) "host" in m.roles() else port > 0
         val busy = "busy" in m && m.flag("busy")
         val probe = "probe_only" in m && m.flag("probe_only")
-        val mobile = "mobile_session_v1" in m && m.flag("mobile_session_v1") && m["desktop_tls"] == JsonPrimitive(true)
-        val owner = "mobile_owner_v1" in m && m.flag("mobile_owner_v1")
+        val mobile = "mobile_session_v1" in m && m.flag("mobile_session_v1")
         return if (kind == "query") null else Peer(
-            id, name, source, port, platform, host, busy, probe, mobile = mobile,
-            mobileOwner = owner && mobile && host && port > 0 && platform.startsWith("Windows", ignoreCase = true)
+            id, name, source, port, platform, host, busy, probe, mobile = mobile
         )
     }
 
     fun message(kind: String, sender: String, target: String, session: String): ByteArray {
         require(kind == "probe" || kind == "bye")
-        require(listOf(sender, target, session).all { idPattern.matches(it) })
+        require(listOf(sender, target, session).all(::validId))
         return (buildJsonObject {
             put("proto", SESSION)
             put("kind", kind)
@@ -106,7 +105,16 @@ internal object Wire {
             line.write(byte)
         }
         val m = decode(line.toByteArray())
-        require(m.string("proto") == SESSION && m.string("kind").isNotEmpty())
+        val kind = m.string("kind")
+        require(m.string("proto") == SESSION && kind.isNotBlank())
+        if ((kind == "request" || kind == "ready") && "mobile_session_v1" in m && m.flag("mobile_session_v1")) {
+            require(validId(m.string("id")) && validId(m.string("target")) && validId(m.string("session")))
+            require(m["id"] != m["target"])
+            val revision = m.getValue("revision").jsonPrimitive
+            require(!revision.isString && revision.content.toInt() >= 0)
+            if (kind == "request") require(revision == JsonPrimitive(0))
+            if (kind == "request" || "control" in m) m.flag("control")
+        }
         return m
     }
 

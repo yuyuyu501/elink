@@ -7,7 +7,6 @@ import math
 import multiprocessing as mp
 import socket
 import sys
-import tempfile
 import threading
 import time
 from contextlib import ExitStack
@@ -19,65 +18,10 @@ from PySide6.QtGui import QColor, QFont, QImage, QPainter, QSurfaceFormat
 from PySide6.QtNetwork import QHostAddress
 from PySide6.QtWidgets import QApplication
 
-from frontend.desktop.access import DesktopIdentity
 from frontend.desktop.connection import DesktopConnection
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
 from frontend.desktop.ui.preview import PreviewWidget
 from frontend.desktop.ui.video_surface import video_surface_format
-
-
-def isolated_identities(
-    root: Path, host_id: str, mode: str = "view"
-) -> tuple[DesktopIdentity, DesktopIdentity]:
-    """Ephemeral issuer for a single isolated benchmark. No pairing files or global trust."""
-    from datetime import datetime, timedelta, timezone
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    now = datetime.now(timezone.utc)
-    issuer = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "Elink loopback test CA")])
-    template = (
-        x509.CertificateBuilder()
-        .issuer_name(name)
-        .not_valid_before(now - timedelta(minutes=1))
-        .not_valid_after(now + timedelta(hours=1))
-    )
-    ca = (
-        template.subject_name(name)
-        .public_key(issuer.public_key())
-        .serial_number(x509.random_serial_number())
-        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
-        .sign(issuer, hashes.SHA256())
-    )
-    pem = serialization.Encoding.PEM
-
-    def issue(role, scope):
-        store = DesktopIdentity(root / role)
-        directory = store.managed = root / "issuer" / role
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        key = ec.generate_private_key(ec.SECP256R1())
-        certificate = (
-            template.subject_name(x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, role)]))
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .add_extension(
-                x509.SubjectAlternativeName([x509.UniformResourceIdentifier("urn:elink:" + scope)]),
-                critical=False,
-            )
-            .sign(issuer, hashes.SHA256())
-        )
-        (directory / "ca.pem").write_bytes(ca.public_bytes(pem))
-        (directory / "cert.pem").write_bytes(certificate.public_bytes(pem))
-        (directory / "key.pem").write_bytes(
-            key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
-        )
-        (directory / "key.pem").chmod(0o600)
-        return store
-
-    return issue("host", "host:" + host_id), issue("viewer", mode)
 
 
 def direct_quality(seconds, width, height, fps, bitrate, codec, encoder):
@@ -378,7 +322,7 @@ def paired(
 
     from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
     from backend.media.frame import Frame
-    from frontend.desktop.ui.window import MainWindow
+    from frontend.desktop.ui.window import MainWindow, SharePrompt
 
     QSurfaceFormat.setDefaultFormat(video_surface_format())
     app = QApplication.instance() or QApplication([])
@@ -500,13 +444,22 @@ def paired(
     service = Recorder()
     settings = HostSettings(capture_backend="auto" if capture_backend == "gdi" else capture_backend)
     connection = DesktopConnection(service, "bbbbbbbb" if host else "aaaaaaaa", settings)
-    if connection.credentials.managed is None:
-        raise ValueError("回环转发双机基准需要独立的受管测试证书（ELINK_TLS_DIR）")
     connection.error.connect(fail)
     service.log.connect(lambda text, level: log("message", text=text, level=level))
-    view = None
+    view = prompt = None
     with output.open("w", encoding="utf-8", buffering=1) as report, ExitStack() as stack:
         if host:
+            # A forwarded port is not evidence that the operator is on this machine.
+            stack.enter_context(
+                patch("frontend.desktop.settings.load_share_allowlist", return_value={})
+            )
+
+            def confirm(request):
+                nonlocal prompt
+                prompt = SharePrompt(connection, request, allow_remember=False)
+                prompt.open()
+
+            connection.approval_requested.connect(confirm)
             if frame_route == "readback":
                 stack.enter_context(
                     patch("backend.media.video.codec.d3d11_encoder.available", return_value=False)
@@ -583,7 +536,7 @@ def paired(
             view.show()
             view.activateWindow()
             connection.connect_peer(
-                dict(id="bbbbbbbb", ip="127.0.0.1", session_port=port, desktop_tls=True),
+                dict(id="bbbbbbbb", ip="127.0.0.1", session_port=port),
                 ViewerSettings(stream_fps=120, stream_bitrate_kbps=10000, volume=0),
                 True,
             )
@@ -591,6 +544,11 @@ def paired(
             deadline = clock() + 110
             while not errors and clock() < deadline:
                 app.processEvents()
+                if host and prompt is not None and connection.phase == "idle":
+                    fail("Benchmark sharing was declined, cancelled or timed out")
+                if connection.phase == "active" and not connection._control:
+                    fail("Paired input benchmark requires explicit control permission")
+                    continue
                 if connection.phase == "active" and (host or view.capture_input()):
                     break
                 time.sleep(0.005)
@@ -918,6 +876,24 @@ def run(
     patches = ExitStack()
     result = None
     try:
+        patches.enter_context(
+            patch("frontend.desktop.settings.load_share_allowlist", return_value={})
+        )
+
+        def confirm_loopback(request):
+            # This benchmark owns both ends. Only answer its exact, view-only socket pair.
+            local = viewer.socket
+            own_view = (
+                not request.control
+                and local is not None
+                and request.socket.peerAddress().isLoopback()
+                and request.socket.peerPort() == local.localPort()
+                and request.visitor == viewer.identity
+                and request.session == viewer._session_id
+            )
+            host.answer_share(request, "view" if own_view else "deny")
+
+        host.approval_requested.connect(confirm_loopback)
         if synthetic or quality:
             patches.enter_context(region)
             patches.enter_context(
@@ -947,8 +923,6 @@ def run(
                 break
         else:
             raise RuntimeError("没有可用的测试端口")
-        root = Path(patches.enter_context(tempfile.TemporaryDirectory()))
-        host.credentials, viewer.credentials = isolated_identities(root, host.identity)
         settings = ViewerSettings(
             stream_width=width,
             stream_height=height,
@@ -963,7 +937,6 @@ def run(
                 "id": "benchmark-host",
                 "ip": "127.0.0.1",
                 "session_port": host.server.serverPort(),
-                "desktop_tls": True,
             },
             settings,
             False,

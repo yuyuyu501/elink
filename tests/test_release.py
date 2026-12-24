@@ -339,6 +339,34 @@ class ReleaseTests(unittest.TestCase):
                 release.archive("1.2.3", tag)
         self.assertFalse((self.output / "package-summary.json").exists())
 
+    @patch.dict(os.environ, GH_TOKEN="test-only")
+    def test_private_asset_auth_stays_on_repository_api_during_resume(self):
+        asset = dict(
+            id=123,
+            name="test",
+            size=6,
+            state="uploaded",
+            digest="sha256:" + hashlib.sha256(b"abcdef").hexdigest(),
+        )
+        path = self.root / "test"
+        path.write_bytes(b"abc")
+        reply = io.BytesIO(b"def")
+        reply.status = 206
+        reply.headers = {"Content-Range": "bytes 3-5/6"}
+        with patch.object(release.urllib.request, "urlopen", return_value=reply) as fetch:
+            with self.assertRaisesRegex(ValueError, "Invalid release asset ID"):
+                release.download(dict(asset, id=True), self.root)
+            fetch.assert_not_called()
+            release.download(asset, self.root)
+        request = fetch.call_args.args[0]
+        self.assertEqual(request.full_url, f"{release.API}/releases/assets/123")
+        self.assertEqual(request.get_header("Accept"), "application/octet-stream")
+        self.assertEqual(request.get_header("Range"), "bytes=3-")
+        self.assertEqual(request.unredirected_hdrs["Authorization"], "Bearer test-only")
+        self.assertNotIn("Authorization", request.headers)
+        self.assertEqual(path.read_bytes(), b"abcdef")
+
+    @patch.dict(os.environ, GH_TOKEN="")
     def test_partial_download_and_server_ignoring_range(self):
         asset = dict(
             name="test",

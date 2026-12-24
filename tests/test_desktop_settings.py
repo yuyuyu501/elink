@@ -11,6 +11,55 @@ from frontend.desktop import settings
 from frontend.desktop.service import ViewerSettings, _host_config
 
 
+class ShareAllowlistTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(settings, "data_dir", return_value=self.root))
+        self.path = self.root / "config" / "share_allowlist.json"
+
+    def test_persist_permissions_by_full_id_and_clear_only_this_file(self):
+        self.assertEqual(settings.load_share_allowlist(), {})
+        self.assertFalse(self.path.exists())
+        self.assertTrue(settings.remember_share("a" * 32, "control"))
+        self.assertTrue(settings.remember_share("a" * 16, "view"))
+        expected = {"a" * 32: "control", "a" * 16: "view"}
+        self.assertEqual(json.loads(self.path.read_text(encoding="utf-8")), expected)
+        self.assertEqual(settings.load_share_allowlist(), expected)
+        for name in ("permissions", "desktop.json"):
+            self.path.with_name(name).write_bytes(b"untouched")
+        with patch.object(settings, "data_dir", return_value=self.root / "another-user"):
+            self.assertEqual(settings.load_share_allowlist(), {})
+        self.assertTrue(settings.clear_share_allowlist())
+        self.assertTrue(settings.clear_share_allowlist())
+        self.assertFalse(self.path.exists())
+        for name in ("permissions", "desktop.json"):
+            self.assertEqual(self.path.with_name(name).read_bytes(), b"untouched")
+
+    def test_corrupt_records_and_invalid_modes_never_grant_access(self):
+        self.path.parent.mkdir()
+        for data in (b"[1]", b"{", b"\xff", b'{"bad":"control","aaaaaaaa":true,"bbbbbbbb":[]}'):
+            self.path.write_bytes(data)
+            self.assertEqual(settings.load_share_allowlist(), {})
+        for visitor, mode in (("*", "view"), ("a" * 65, "control"), ("aaaaaaaa", "all")):
+            self.assertFalse(settings.remember_share(visitor, mode))
+        self.assertTrue(settings.remember_share("bbbbbbbb", "view"))
+        self.assertEqual(settings.load_share_allowlist(), {"bbbbbbbb": "view"})
+
+    def test_io_failures_do_not_overwrite_or_clear_prior_entries(self):
+        self.assertTrue(settings.remember_share("aaaaaaaa", "view"))
+        with patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertEqual(settings.load_share_allowlist(), {})
+            self.assertFalse(settings.remember_share("bbbbbbbb", "control"))
+        with patch.object(settings, "QSaveFile") as save:
+            save.return_value.write.side_effect = len
+            save.return_value.commit.return_value = False
+            self.assertFalse(settings.remember_share("aaaaaaaa", "control"))
+            save.return_value.commit.assert_called_once()
+        with patch.object(Path, "unlink", side_effect=PermissionError):
+            self.assertFalse(settings.clear_share_allowlist())
+        self.assertEqual(settings.load_share_allowlist(), {"aaaaaaaa": "view"})
+
+
 class LegacyAccessSettingsTests(unittest.TestCase):
     def test_obsolete_access_switch_is_ignored_and_not_saved(self):
         with TemporaryDirectory() as folder:

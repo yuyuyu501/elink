@@ -1,15 +1,29 @@
 package com.elink.client
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.runtime.*
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.SocketTimeoutException
-import javax.net.ssl.SSLException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.serialization.json.*
 
+internal fun shareFailure(reason: String): String = when {
+    "使用中" in reason -> "设备正在使用中"
+    "确认超时" in reason -> "电脑共享确认超时"
+    "未允许" in reason -> "电脑未允许共享桌面"
+    "超时" in reason -> "电脑会话超时"
+    else -> "电脑拒绝或未能启动共享"
+}
+
 internal class Negotiation(val local: String, val peer: Peer, val requested: Boolean) {
     val id = Wire.newId()
+    val requestError: String? get() = when {
+        !Wire.validId(local) || !Wire.validId(peer.id) || peer.id == local -> "目标设备不匹配"
+        else -> peer.remoteError
+    }
     var revision = 0
         private set
     private var candidates = emptyList<String>()
@@ -47,7 +61,7 @@ internal class Negotiation(val local: String, val peer: Peer, val requested: Boo
     }
     fun request(): ByteArray {
         peer.route?.checkActive()
-        check(peer.remoteError == null && peer.id != local)
+        check(requestError == null)
         return frame("request") {
             put("mobile_session_v1", true); put("mobile_audio_v1", true)
             put("control", requested); put("picture", initial.json())
@@ -112,7 +126,7 @@ internal class RemoteSession(
     private val context: Context, local: String, val peer: Peer, control: Boolean,
     private val ended: (String) -> Unit
 ) {
-    private val tls = DesktopTls(context, peer)
+    private val socket = Socket()
     private val wire = Negotiation(local, peer, control)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val outgoing = Channel<ByteArray>(32)
@@ -124,7 +138,7 @@ internal class RemoteSession(
     private var channels = false
     private var foreground = false
     private var connected = false
-    var status by mutableStateOf("正在建立加密连接…")
+    var status by mutableStateOf("正在连接电脑…")
         private set
     var renderer by mutableStateOf<org.webrtc.SurfaceViewRenderer?>(null)
         private set
@@ -181,6 +195,7 @@ internal class RemoteSession(
     }
     val textAllowed get() = wire.text && controlling
     val input = InputChannel { label, bytes ->
+        if (peer.route?.active == false) return@InputChannel false
         val ok = try {
             rtc?.send(label, bytes) == true
         } catch (_: IllegalStateException) {
@@ -193,11 +208,12 @@ internal class RemoteSession(
     }
 
     fun start() {
+        wire.requestError?.let { return finish(it) }
         input.onTouchFailure = {
             touchAvailable = false
             touchError = "电脑触控注入失败，已切回屏幕触控"
         }
-        deadline(15000, "加密连接超时")
+        deadline(15000, "连接超时")
         scope.launch {
             try {
                 profiles = withContext(Dispatchers.Default) { runCatching { DecoderProfile.probe() }.getOrDefault(emptyList()) }
@@ -207,32 +223,43 @@ internal class RemoteSession(
                     quality = DisplaySettings(best.first, best.second)
                     wire.initial = quality.resolve()
                 }
-                val socket = withContext(Dispatchers.IO) { tls.connect() }
+                withContext(Dispatchers.IO) {
+                    check(Build.VERSION.SDK_INT >= 31) { "远控需要 Android 12 或更高版本" }
+                    peer.route?.checkActive()
+                    peer.route?.bind(socket)
+                    socket.connect(InetSocketAddress(peer.address, peer.port), 5000)
+                    socket.tcpNoDelay = true
+                    socket.soTimeout = 30000
+                }
+                val request = wire.request()
                 connected = true
                 val output = socket.outputStream
                 val source = socket.inputStream.buffered()
                 scope.launch(Dispatchers.IO) {
                     try {
-                        for (bytes in outgoing) { output.write(bytes); output.flush() }
+                        for (bytes in outgoing) {
+                            peer.route?.checkActive()
+                            output.write(bytes)
+                            output.flush()
+                        }
+                    } catch (e: RouteChanged) {
+                        withContext(Dispatchers.Main) { finish(e.message) }
                     } catch (_: Exception) {
                         withContext(Dispatchers.Main) { finish("信令发送失败") }
                     }
                 }
-                status = "正在连接电脑…"
+                status = "等待对方响应…"
                 deadline(30000, "连接超时，请检查电脑和网络")
-                send(wire.request())
+                send(request)
                 while (isActive) {
                     val msg = withContext(Dispatchers.IO) { Wire.read(source) }
+                    peer.route?.checkActive()
                     handle(msg)
                 }
             } catch (_: CancellationException) {
                 // Closed by the screen or the peer.
-            } catch (e: IdentityFailure) {
-                finish(e.reason)
             } catch (e: RouteChanged) {
                 finish(e.message)
-            } catch (_: SSLException) {
-                finish("电脑忙碌或加密连接失败，请检查双方证书和时间")
             } catch (_: SocketTimeoutException) {
                 finish("连接超时，请检查电脑和网络")
             } catch (_: SecurityException) {
@@ -249,6 +276,10 @@ internal class RemoteSession(
             var tick = 0
             while (isActive) {
                 delay(50)
+                if (peer.route?.active == false) {
+                    finish(RouteChanged().message)
+                    return@launch
+                }
                 input.flushMotion()
                 if (++tick % 10 == 0) input.heartbeat()
                 if (tick % 40 == 0 && showing && foreground) rtc?.poll()
@@ -313,20 +344,16 @@ internal class RemoteSession(
     }
     private fun handle(m: JsonObject) {
         val kind = m.getValue("kind").jsonPrimitive.content
-        wire.checkPeer(m)
+        // A busy host rejects before any session exists, so its error frame
+        // carries no session identifiers to check against.
+        if (kind != "error") wire.checkPeer(m)
         if (kind == "error") {
             val reason = m["message"]?.jsonPrimitive?.content.orEmpty()
-            finish(when {
-                "使用中" in reason -> "电脑正在使用中"
-                "超时" in reason -> "电脑会话超时"
-                "未允许" in reason -> "电脑未允许共享"
-                "身份" in reason -> "设备身份校验失败"
-                else -> "电脑拒绝或未能启动共享"
-            })
+            finish(if (stopping) "已断开连接" else shareFailure(reason))
             return
         }
         if (stopping && kind != "bye" && kind != "bye_ack") return
-        if (kind in setOf("ready", "candidate_failed", "rtc", "remembered", "mode") &&
+        if (kind in setOf("ready", "candidate_failed", "rtc", "mode") &&
             m["revision"] != JsonPrimitive(wire.revision)) return
         when (kind) {
             "ping" -> send(wire.frame("pong") { put("token", m.getValue("token")) })
@@ -416,10 +443,13 @@ internal class RemoteSession(
         if (closed) return
         closed = true
         stopping = true
+        connected = false
+        controlling = false
+        showing = false
         input.stop()
         scope.cancel()
         outgoing.close()
-        runCatching { tls.close() }
+        runCatching { socket.close() }
         rtc?.close()
         renderer = null
         if (reason.isNotEmpty()) ended(reason)

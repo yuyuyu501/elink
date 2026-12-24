@@ -25,6 +25,7 @@ from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -43,7 +44,7 @@ from backend.platform import detect
 
 from .. import __version__, icons, startup
 from .. import settings as user_settings
-from ..connection import DesktopConnection, saved_picture
+from ..connection import DesktopConnection, ShareRequest, saved_picture
 from ..discovery import DiscoveryService
 from ..error_report import remember, save_error
 from ..service import HostSettings, SessionService, SessionStats, ViewerSettings
@@ -63,6 +64,64 @@ NAV_ITEMS = [
 NAV_INDEX = {key: index for index, (key, _caption, _icon) in enumerate(NAV_ITEMS)}
 SETTINGS_INDEX = len(NAV_ITEMS)
 PAGE_INDEX = {**NAV_INDEX, "settings": SETTINGS_INDEX}
+
+
+class SharePrompt(QMessageBox):
+    """One local decision, tied to the lifetime of the incoming request."""
+
+    def __init__(
+        self,
+        connection: DesktopConnection,
+        request: ShareRequest,
+        parent: QWidget | None = None,
+        *,
+        name: str = "",
+        allow_remember: bool = True,
+    ) -> None:
+        super().__init__(parent)
+        self.connection = connection
+        self.request = request
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle("Elink · 桌面共享")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        action = "观看并控制" if request.control else "观看"
+        address = request.socket.peerAddress().toString()
+        device = f"设备：{' '.join(name.split())}\n" if name else ""
+        self.setText(
+            f"此设备请求{action}本机桌面。\n\n{device}地址：{address}\n设备 ID：{request.visitor}"
+        )
+        if allow_remember:
+            self.setCheckBox(QCheckBox("下次允许此设备按本次选择的权限直接进入", self))
+        deny = self.addButton("拒绝", QMessageBox.ButtonRole.RejectRole)
+        self.view_button = self.addButton("仅观看", QMessageBox.ButtonRole.AcceptRole)
+        self.control_button = (
+            self.addButton("允许控制", QMessageBox.ButtonRole.AcceptRole)
+            if request.can_control
+            else None
+        )
+        self.setDefaultButton(deny)
+        self.setEscapeButton(deny)
+        self.finished.connect(self._answer)
+        connection.changed.connect(self._check_request)
+
+    def _check_request(self) -> None:
+        if self.connection.pending_share is not self.request:
+            self.reject()
+
+    def _answer(self) -> None:
+        self.connection.changed.disconnect(self._check_request)
+        if self.connection.pending_share is not self.request:
+            return
+        choice = "deny"
+        if self.clickedButton() is self.view_button:
+            choice = "view"
+        elif self.control_button is not None and self.clickedButton() is self.control_button:
+            choice = "control"
+        self.connection.answer_share(
+            self.request,
+            choice,
+            remember=self.checkBox() is not None and self.checkBox().isChecked(),
+        )
 
 
 class MainWindow(QMainWindow):
@@ -89,6 +148,7 @@ class MainWindow(QMainWindow):
         self._recent_logs: deque[tuple[str, str, str]] = deque(maxlen=20)
         self._stream_window: StreamWindow | None = None
         self._picture_dialog: PictureDialog | None = None
+        self._share_prompt: SharePrompt | None = None
         self._update_worker = None
         self._update_cancel = threading.Event()
         self._update_stage = ""
@@ -333,6 +393,8 @@ class MainWindow(QMainWindow):
             )
         )
         self.connection.changed.connect(self._connection_changed)
+        self.connection.approval_requested.connect(self._approve_share)
+        self.connection.share_warning.connect(lambda message: self.log(message, "warn"))
         self.connection.capture_changed.connect(self._refresh_capture)
         self.connection.connected.connect(self._session_connected)
         self.connection.picture_applied.connect(self._picture_applied)
@@ -344,6 +406,7 @@ class MainWindow(QMainWindow):
         self.connection.finished.connect(self._session_finished)
 
         settings = self.settings_page
+        settings.clear_allowlist.clicked.connect(self._clear_share_allowlist)
         settings.startup_changed.connect(self._change_startup)
         settings.tray_changed.connect(self._change_tray)
         settings.admin_changed.connect(self._change_admin)
@@ -718,6 +781,46 @@ class MainWindow(QMainWindow):
         if self._stream_window is not None:
             self._stream_window.refresh_capture(self.connection)
 
+    def _approve_share(self, request: ShareRequest) -> None:
+        if self.connection.pending_share is not request or self._share_prompt is not None:
+            return
+        if self.isMinimized():
+            self.showNormal()
+        self._restore_window()
+        name = next(
+            (
+                peer.get("name", "")
+                for peer in self.discovery.peers()
+                if peer["id"] == request.visitor
+            ),
+            "",
+        )
+        prompt = SharePrompt(self.connection, request, self, name=name)
+        self._share_prompt = prompt
+        prompt.finished.connect(self._share_prompt_closed)
+        prompt.open()
+
+    def _share_prompt_closed(self) -> None:
+        if self.sender() is self._share_prompt:
+            self._share_prompt = None
+
+    def _clear_share_allowlist(self) -> None:
+        if (
+            QMessageBox.question(
+                self,
+                "清除本机白名单",
+                "清除所有已记住的设备权限？通过白名单自动进入的共享将断开，下次连接需重新确认。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        if self.connection.clear_share_allowlist():
+            self.notice_bar.show_message("已清除本机白名单", "info")
+        else:
+            self.notice_bar.show_message("未能清除本机白名单，请检查文件访问权限。", "error")
+
     def _host_input_changed(self, enabled):
         if self._loading_settings:
             return
@@ -725,7 +828,12 @@ class MainWindow(QMainWindow):
         self.connection.host.allow_inject = enabled
         conn = self.connection
         if not enabled and conn.role == "host" and conn._control:
-            if conn.phase == "active":
+            if conn.phase == "authorizing":
+                if self._share_prompt and self._share_prompt.control_button:
+                    self._share_prompt.control_button.hide()
+            elif conn.phase == "portal":
+                conn._control_granted = False
+            elif conn.phase == "active":
                 conn._control = conn._control_granted = False
                 self.service.set_host_control(False)
                 conn._send("mode", control=False)
@@ -737,6 +845,9 @@ class MainWindow(QMainWindow):
     def _connection_changed(self) -> None:
         self._refresh_capture()
         phase = self.connection.phase
+        waiting = self.connection.waiting_for_share
+        if phase == "authorizing":
+            self.notice_bar.show_message("请确认是否允许对方共享本机桌面。", "info")
         if self.connection.role == "host" and phase == "portal":
             self.notice_bar.show_message("等待系统授权和共享画面，请在系统窗口中选择屏幕。", "info")
         if self.connection.role == "host" and phase == "active":
@@ -756,19 +867,29 @@ class MainWindow(QMainWindow):
                 settings_ready=phase not in {"idle", "stopping"},
             )
             status = "调整中" if phase in {"updating", "validating", "negotiating"} else "连接中"
+            if waiting:
+                status = "等待对方响应…"
             if phase == "active":
                 status = "已连接" if self.connection._control or detect().is_windows else "观看中"
             self._stream_window.set_status(status, "ok" if phase == "active" else "busy")
             if phase in {"stopping", "idle"}:
                 self._close_stream_window()
-        if phase in {"connecting", "preparing", "receiving", "updating"}:
+        if waiting:
+            self.notice_bar.show_message("等待对方响应…", "info")
+        elif phase in {"connecting", "preparing", "receiving", "updating"} or (
+            phase == "negotiating" and self.connection._revision == 0
+        ):
             self.notice_bar.show_message(
                 "正在调整画面…" if phase == "updating" else "正在建立桌面连接…", "info"
             )
         elif (
             phase in {"stopping", "idle"}
             and not self.connection.fault_id
-            and (phase == "stopping" or self.notice_bar._message in {"桌面已连接", "正在断开连接…"})
+            and (
+                phase == "stopping"
+                or self.notice_bar._message
+                in {"桌面已连接", "正在断开连接…", "请确认是否允许对方共享本机桌面。"}
+            )
         ):
             self.notice_bar.show_message(
                 "正在断开连接…" if phase == "stopping" else "桌面已断开", "info"
