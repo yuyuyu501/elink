@@ -332,4 +332,16 @@ class RemoteSessionTest {
             assertFalse(n.touch || n.control)
         }
     }
+
+    @Test fun onlyCurrentVideoFeedbackCanSupplyTheOptionalRtt() {
+        val video = buildJsonObject { put("revision", 2); put("applied_seq", 7) }
+        assertEquals(7L, hostVideoSequence(video, 2, 6, 7))
+        assertNull(hostVideoSequence(video, 3, 6, 7))
+        assertNull(hostVideoSequence(video, 2, 8, 9))
+        assertNull(hostVideoSequence(video, 2, 5, 6))
+        assertNull(hostRtt(video))
+        assertNull(hostRtt(buildJsonObject { put("rtt_ms", "10") }))
+        assertNull(hostRtt(buildJsonObject { put("rtt_ms", -1) }))
+        assertEquals(15, hostRtt(buildJsonObject { put("rtt_ms", 15.3) }))
+    }
 }

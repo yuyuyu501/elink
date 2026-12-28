@@ -38,7 +38,7 @@ internal class PointerInput(
     private var wheel = 0f
 
     fun cancel() {
-        input.releaseButtons()
+        input.releaseButtons(this)
         state = Gesture.IDLE
         mouseButtons = 0
         wheel = 0f
@@ -51,7 +51,7 @@ internal class PointerInput(
     fun move(x: Float, y: Float, time: Long, point: Position) {
         if (state == Gesture.TAP && hypot(x - startX, y - startY) > slop) {
             if (directDrag || time - startTime >= holdMs) {
-                input.move(checkNotNull(start), true); input.button(1, true)
+                input.move(checkNotNull(start), true); input.button(1, true, this)
                 state = Gesture.DRAG
             } else state = Gesture.MOVE
         }
@@ -62,7 +62,7 @@ internal class PointerInput(
             Gesture.TAP -> {
                 input.move(point, true)
                 val button = if (time - startTime >= holdMs) 2 else 1
-                input.button(button, true); input.button(button, false)
+                input.button(button, true, this); input.button(button, false, this)
             }
             Gesture.DRAG, Gesture.MOVE -> input.move(point, true)
             else -> Unit
@@ -91,7 +91,7 @@ internal class PointerInput(
             val next = if (action == MotionEvent.ACTION_UP) 0 else e.buttonState
             for (index in 0..2) {
                 val mask = 1 shl index
-                if ((next xor mouseButtons) and mask != 0) input.button(index + 1, next and mask != 0)
+                if ((next xor mouseButtons) and mask != 0) input.button(index + 1, next and mask != 0, this)
             }
             mouseButtons = next
             return true

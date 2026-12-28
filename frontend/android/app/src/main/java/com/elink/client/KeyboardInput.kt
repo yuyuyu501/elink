@@ -68,6 +68,7 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     private val pointer = PointerInput(input, ViewConfiguration.get(context).scaledTouchSlop,
         ViewConfiguration.getLongPressTimeout(), 36f * resources.displayMetrics.density)
     private val touch = TouchInput(input)
+    var cancelMapping: () -> Unit = {}
     private var gestureEpoch: Long? = null
     var inputMode: InputMode = InputMode.SCREEN_TOUCH
         set(value) {
@@ -113,6 +114,7 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     }
     private fun cancelGesture() {
         gestureEpoch = null
+        cancelMapping()
         cancelCanvasInput(pointer, touch, input)
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {

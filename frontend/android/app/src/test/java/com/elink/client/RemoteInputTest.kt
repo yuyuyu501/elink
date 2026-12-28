@@ -280,4 +280,51 @@ class RemoteInputTest {
         VirtualKeyState(input).tap(listOf(vk(87), vk(68)))
         assertEquals(listOf(87, 68, -68, -87), keyEvents().takeLast(4))
     }
+
+    @Test fun directionChangesKeepCommonKeysHeldWhileJumpAndSprintAreIndependent() {
+        input.start(false)
+        val layout = defaultGameLayout()
+        val pad = GamePress(input, layout[0])
+        val jump = GamePress(input, layout[1])
+        val sprint = GamePress(input, layout[2])
+        sprint.down(0f, 0f); pad.down(0f, -1f); pad.move(.1f, -.9f)
+        pad.move(1f, -1f); jump.down(0f, 0f); jump.release(); jump.release()
+        pad.move(1f, 0f); pad.move(0f, 0f); sprint.release(); pad.release()
+        assertEquals(listOf(16, 87, 68, 32, -32, -87, -68, -16), keyEvents())
+        assertTrue(events("mouse_button").isEmpty()); assertTrue(events("touch").isEmpty())
+    }
+    @Test fun gameChordsShareHardwareKeysAndCancelledContactsCannotReenter() {
+        val key = defaultGameLayout()[1].copy(keys = listOf(vk(87), vk(16)), title = "冲刺")
+        input.start(false)
+        val chord = GamePress(input, key)
+        chord.down(0f, 0f); input.key(87, true); chord.release(); input.key(87, false)
+        assertEquals(listOf(16, 87, -16, -87), keyEvents())
+        val pad = GamePress(input, defaultGameLayout()[0])
+        pad.down(1f, 0f); notify("input_expired", 1); notify("input_ready", 2)
+        pad.move(0f, 1f); pad.release()
+        assertEquals(5, keyEvents().size)
+        val next = GamePress(input, key)
+        next.down(0f, 0f); input.stop(); next.release()
+        GamePress(input, key).down(0f, 0f)
+        assertEquals(listOf(16, 87, -87, -16), keyEvents().takeLast(4))
+    }
+    @Test fun mappedMouseRequiresPositionAndSurvivesNormalPointerCancellation() {
+        val key = defaultGameLayout()[1].copy(mouse = 1, keys = emptyList())
+        input.start(false)
+        assertFalse(GamePress(input, key).down(0f, 0f))
+        assertTrue(events("mouse_button").isEmpty())
+        input.move(center)
+        val first = GamePress(input, key); val second = GamePress(input, key)
+        first.down(0f, 0f); second.down(0f, 0f)
+        pointer.directDrag = true
+        pointer.down(0, 0f, 0f, 0, center); pointer.move(80f, 0f, 40, Position(35, 85))
+        first.release(); pointer.cancel()
+        assertEquals(1, events("mouse_button").size)
+        second.release(); second.release()
+        assertEquals(listOf(true, false), events("mouse_button").map { it.getValue("pressed").jsonPrimitive.boolean })
+        assertEquals(JsonPrimitive(35), events("mouse_move").last()["x"])
+        val right = GamePress(input, key.copy(mouse = 2))
+        right.down(0f, 0f); input.stop(); right.release()
+        assertEquals(listOf(1, 1, 2, 2), events("mouse_button").map { it.getValue("button").jsonPrimitive.int })
+    }
 }

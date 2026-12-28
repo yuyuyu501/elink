@@ -83,25 +83,30 @@ internal enum class ControlPage(val title: String) {
     }
 }
 
-internal enum class ControlLayer { VIDEO, PANEL, KEYS, ZOOM }
+internal enum class ControlLayer { VIDEO, PANEL, KEYS, ZOOM, EDIT_MAPPING }
 
 internal class RemoteControlsState {
     var page by mutableStateOf(ControlPage.PICTURE)
         private set
     var layer by mutableStateOf(ControlLayer.VIDEO)
         private set
+    var mappingPage by mutableStateOf(false)
+        private set
+    fun mapping(open: Boolean) { mappingPage = open }
+    fun editMapping() { mappingPage = false; layer = ControlLayer.EDIT_MAPPING }
     var volumeBeforeMute = 100
     var shortcutDraft by mutableStateOf<ShortcutDraft?>(null)
     val naming get() = shortcutDraft?.naming == true
     val panelOpen get() = layer == ControlLayer.PANEL || layer == ControlLayer.KEYS
     fun canvasEnabled(controlling: Boolean) = controlling && layer == ControlLayer.VIDEO && shortcutDraft == null
-    fun show(next: ControlPage) { page = next; layer = ControlLayer.PANEL }
+    fun show(next: ControlPage) { mappingPage = false; page = next; layer = ControlLayer.PANEL }
     fun keys() { if (page == ControlPage.INPUT && panelOpen) layer = ControlLayer.KEYS }
     fun zoom() { layer = ControlLayer.ZOOM }
-    fun close() { layer = ControlLayer.VIDEO }
+    fun close() { mappingPage = false; layer = ControlLayer.VIDEO }
     fun back(typing: Boolean, hideKeyboard: () -> Unit, disconnect: () -> Unit) {
         when {
             typing -> hideKeyboard()
+            mappingPage -> mappingPage = false
             layer == ControlLayer.KEYS -> show(ControlPage.INPUT)
             layer != ControlLayer.VIDEO -> close()
             else -> disconnect()
@@ -375,7 +380,7 @@ internal fun PicturePage(session: RemoteSession) {
         }
         if (session.hasVideoSize) Text("接收画面 · ${session.video.width}×${session.video.height} · " +
             (displayNames[session.displayActual] ?: "显示未确认"), style = MaterialTheme.typography.bodySmall)
-        for (info in listOf(session.runtimeInfo, session.metrics)) {
+        for (info in listOf(session.runtimeInfo, session.performance?.details ?: "等待视频统计")) {
             if (info.isNotBlank()) Text(info, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -409,9 +414,20 @@ internal fun SoundPage(session: RemoteSession, state: RemoteControlsState) {
 @Composable
 internal fun InputPage(
     session: RemoteSession, state: RemoteControlsState, actual: InputMode,
-    inputHeight: Dp?, onMode: (InputMode) -> Unit, onKeyboard: () -> Unit
+    inputHeight: Dp?, onMode: (InputMode) -> Unit, onKeyboard: () -> Unit,
+    gameEnabled: Boolean, onGameEnabled: (Boolean) -> Unit, onMapping: () -> Unit, onEdit: () -> Unit
 ) {
     if (!session.controlling) return
+    if (state.mappingPage) {
+        TextButton({ state.mapping(false) }, Modifier.padding(start = 6.dp)) { Text(if (inputHeight == null) "返回输入" else "返回键鼠") }
+        SwitchRow("显示游戏按键", gameEnabled, onGameEnabled)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            OutlinedButton(onEdit, Modifier.fillMaxWidth()) { Text("编辑布局") }
+            Text("方向盘默认映射 WASD，动作键可绑定键盘、组合键或鼠标。横竖屏分别保存。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        return
+    }
     if (inputHeight != null && state.shortcutDraft == null) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             for (mode in InputMode.entries) {
@@ -419,6 +435,9 @@ internal fun InputPage(
                     Text(mode.label, style = MaterialTheme.typography.labelMedium,
                         color = if (mode == actual) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+            }
+            TextButton(onMapping, Modifier.weight(1f), contentPadding = PaddingValues(0.dp)) {
+                Text("按键映射", style = MaterialTheme.typography.labelMedium)
             }
             TextButton(onKeyboard, enabled = session.textAllowed, contentPadding = PaddingValues(0.dp)) {
                 Text("输入法", style = MaterialTheme.typography.labelMedium)
@@ -428,7 +447,10 @@ internal fun InputPage(
         VirtualKeys(session.input, session.prefs, state)
         return
     }
-    if (inputHeight == null) ChoiceRow("输入模式", actual, InputMode.entries, { it.label }, onSelect = onMode)
+    if (inputHeight == null) {
+        OutlinedButton(onMapping, Modifier.fillMaxWidth().padding(horizontal = 16.dp)) { Text("按键映射") }
+        ChoiceRow("输入模式", actual, InputMode.entries, { it.label }, onSelect = onMode)
+    }
     if (inputHeight != null) {
         VirtualKeys(session.input, session.prefs, state, if (state.shortcutDraft == null) inputHeight - 48.dp else inputHeight)
         return

@@ -10,6 +10,16 @@ internal fun remoteOrientation(value: Any?): Int =
 
 internal class AppSettings(context: Context) {
     private val prefs = context.getSharedPreferences("display", Context.MODE_PRIVATE)
+    var showPerformance: Boolean
+        get() = prefs.all["showPerformance"] == true
+        set(value) { prefs.edit().putBoolean("showPerformance", value).apply() }
+    var showGameKeys: Boolean
+        get() = prefs.all["showGameKeys"] == true
+        set(value) { prefs.edit().putBoolean("showGameKeys", value).apply() }
+    fun gameLayout(portrait: Boolean) = decodeGameLayout(prefs.all["gameLayout:$portrait"] as? String)
+    fun saveGameLayout(portrait: Boolean, layout: List<GameControl>) {
+        prefs.edit().putString("gameLayout:$portrait", encodeGameLayout(layout)).apply()
+    }
     var shortcuts: List<KeyboardShortcut>
         get() = decodeShortcuts(prefs.all["keyboardShortcuts"] as? String)
         set(value) { prefs.edit().putString("keyboardShortcuts", encodeShortcuts(value)).apply() }

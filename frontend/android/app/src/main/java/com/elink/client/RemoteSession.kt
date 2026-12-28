@@ -2,6 +2,7 @@ package com.elink.client
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.*
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -17,6 +18,15 @@ internal fun hostAudioStats(audio: JsonObject?): HostAudioStats {
         ?.takeIf { it in setOf("waiting", "active", "silent", "failed", "stalled") }
     return HostAudioStats(state, count("frames"), count("packets"))
 }
+
+internal fun hostVideoSequence(video: JsonObject, revision: Int, confirmed: Long, requested: Long): Long? {
+    if (video["revision"] != JsonPrimitive(revision)) return null
+    return (video["applied_seq"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
+        ?.takeIf { it in confirmed..requested }
+}
+
+internal fun hostRtt(args: JsonObject): Int? = (args["rtt_ms"] as? JsonPrimitive)?.takeUnless { it.isString }
+    ?.doubleOrNull?.takeIf { it.isFinite() && it >= 0 && it <= Int.MAX_VALUE }?.toInt()
 
 internal fun shareFailure(reason: String): String = when {
     "使用中" in reason -> "设备正在使用中"
@@ -293,8 +303,20 @@ internal class RemoteSession(
         private set
     var runtimeInfo by mutableStateOf("")
         private set
-    var metrics by mutableStateOf("等待首帧统计")
+    var performance by mutableStateOf<PerformanceStats?>(null)
         private set
+    var rttMs by mutableStateOf<Int?>(null)
+        private set
+    private var hostSampleAt = 0L
+    private fun clearHostStats() {
+        runtimeInfo = ""
+        rttMs = null
+    }
+    private fun clearPerformance() {
+        performance = null
+        clearHostStats()
+        rtc?.resetVideoSamples()
+    }
     var touchAvailable by mutableStateOf(false)
         private set
     private var touchInterrupted = false
@@ -516,7 +538,12 @@ internal class RemoteSession(
                     return@launch
                 }
                 input.flushMotion()
-                if (++tick % 10 == 0) input.heartbeat()
+                if (++tick % 10 == 0) {
+                    input.heartbeat()
+                    val cutoff = SystemClock.elapsedRealtime() - STATS_MAX_AGE_MS
+                    if (hostSampleAt < cutoff && runtimeInfo.isNotEmpty()) clearHostStats()
+                    if (performance?.let { it.sample.atMs < cutoff } == true) performance = null
+                }
                 if (tick % 40 == 0 && showing && foreground) {
                     refreshMediaVolume()
                     rtc?.poll()
@@ -572,7 +599,7 @@ internal class RemoteSession(
         wire.stopMedia()
         rtc?.close(); rtc = null; renderer = null
         hasVideoSize = false; displayActual = ""; switchingDisplay = false
-        runtimeInfo = ""; metrics = "等待首帧统计"; audioDetails = ""
+        clearPerformance(); audioDetails = ""
     }
     private fun mediaFailure(reason: String) {
         if (stopping || closed || awaitingFailure) return
@@ -622,7 +649,9 @@ internal class RemoteSession(
             val revision = wire.revision
             val choice = wire.plan?.choice ?: VideoChoice("h264", "", "auto", wire.level)
             rtc = RtcReceiver(context, profiles = profiles, choice = choice, display = displayMode,
-                displayChanged = ::displayChanged, stats = { metrics = it }, sound = { report ->
+                displayChanged = ::displayChanged, stats = {
+                    if (showing && foreground && revision == wire.revision) performance = it
+                }, sound = { report ->
                 if (!closed) {
                     sound = report.message
                     audioDetails = report.details
@@ -657,9 +686,8 @@ internal class RemoteSession(
         rtc?.captureState(hostAudioStats(args["audio"] as? JsonObject))
         val video = args["video"] as? JsonObject ?: return
         val actualInfo = if (options != null) {
-            if (!showing || video["revision"] != JsonPrimitive(wire.revision)) return
-            val seq = (video["applied_seq"] as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull ?: return
-            if (seq !in confirmedSeq..changeSeq) return
+            if (!showing) return
+            val seq = hostVideoSequence(video, wire.revision, confirmedSeq, changeSeq) ?: return
             if (!applying && pending != null && seq == changeSeq && seq > confirmedSeq) {
                 qualityStatus = "电脑已处理请求，以下为上次确认值，请核对运行信息"
                 confirmedSeq = seq
@@ -674,9 +702,11 @@ internal class RemoteSession(
             "电脑运行 · $codec · $encoder · 采集 $capture\n"
         } else ""
         fun value(key: String) = (video[key] as? JsonPrimitive)?.doubleOrNull?.toInt()?.toString() ?: "—"
-        val rtt = (args["rtt_ms"] as? JsonPrimitive)?.doubleOrNull?.toInt()?.toString() ?: "—"
+        if (!foreground || !showing) return
+        hostSampleAt = SystemClock.elapsedRealtime()
+        rttMs = hostRtt(args)
         val adapted = if (video["adapted"] == JsonPrimitive(true)) "（临时降档）" else ""
-        runtimeInfo = "${actualInfo}运行目标$adapted ${value("effective_fps")} fps · ${value("effective_kbps")} kbps · RTT $rtt ms"
+        runtimeInfo = "${actualInfo}运行目标$adapted ${value("effective_fps")} fps · ${value("effective_kbps")} kbps · RTT ${rttMs ?: "—"} ms"
     }
     private fun handle(m: JsonObject) {
         val kind = m.getValue("kind").jsonPrimitive.content
@@ -754,7 +784,7 @@ internal class RemoteSession(
                     confirmed = wire.plan
                     confirmedSeq = changeSeq
                     captureActual = wire.captureActual
-                    runtimeInfo = ""
+                    clearHostStats()
                     qualityStatus = "已应用"
                 } else {
                     qualityStatus = ""
@@ -782,7 +812,11 @@ internal class RemoteSession(
             else -> error("消息与会话阶段不匹配")
         }
     }
-    fun foreground(value: Boolean) { foreground = value; updateFocus() }
+    fun foreground(value: Boolean) {
+        if (foreground != value) clearPerformance()
+        foreground = value
+        updateFocus()
+    }
     private fun updateFocus() {
         if (closed || stopping) return
         refreshMediaVolume()

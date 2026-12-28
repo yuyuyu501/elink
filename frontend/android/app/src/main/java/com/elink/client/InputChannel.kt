@@ -49,7 +49,8 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     val liveEpoch: Long? get() = epoch.takeIf { active && !recovering }
     var keyGeneration by mutableIntStateOf(0)
         private set
-    private val buttons = linkedSetOf<Int>()
+    private val buttons = linkedMapOf<Int, MutableSet<Any>>()
+    val hasPointerPosition get() = position != null
     private var pending: Position? = null
     private var recovering = false
     private var textAllowed = false
@@ -138,12 +139,18 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     fun flushMotion() { pending?.let { move(it) } }
     fun discardPendingMotion() { pending = null }
 
-    fun button(button: Int, down: Boolean) {
-        if (!active || recovering || button !in 1..3 || down == (button in buttons)) return
+    fun button(button: Int, down: Boolean, owner: Any = this) {
+        if (liveEpoch == null || button !in 1..3) return
         val point = position ?: return
+        if (down) {
+            val owners = buttons.getOrPut(button) { mutableSetOf() }
+            if (!owners.add(owner) || owners.size > 1) return
+        } else {
+            val owners = buttons[button] ?: return
+            if (!owners.remove(owner) || owners.isNotEmpty()) return
+            buttons.remove(button)
+        }
         move(point, reliable = true)
-        if (!active) return
-        if (down) buttons.add(button) else buttons.remove(button)
         event("mouse_button") { put("button", button); put("pressed", down) }
     }
 
@@ -223,7 +230,12 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         flush()
     }
 
-    fun releaseButtons() { buttons.toList().forEach { button(it, false) } }
+    fun releaseButtons(owner: Any? = null) {
+        for ((code, owners) in buttons.toMap()) {
+            if (owner != null) button(code, false, owner)
+            else owners.toList().forEach { button(code, false, it) }
+        }
+    }
     fun releaseKeys() {
         for ((vk, ext) in keys.keys.toList().asReversed()) {
             event("key", extended = ext) { put("key_code", vk); put("scan_code", 0); put("pressed", false) }

@@ -117,7 +117,7 @@ internal class RtcReceiver(
     private val choice: VideoChoice,
     private val display: String,
     private val displayChanged: (String, String) -> Unit,
-    private val stats: (String) -> Unit,
+    private val stats: (PerformanceStats) -> Unit,
     sound: (AudioReport) -> Unit,
     private val failure: (String) -> Unit
 ) : PeerConnection.Observer {
@@ -139,8 +139,8 @@ internal class RtcReceiver(
     private var audioAllowed = false
     private var started = 0L
     private var firstMs = -1L
-    private var previousAt = 0L
-    private var previousDecoded = 0L
+    private var previousVideo: VideoSample? = null
+    private var sampleGeneration = 0
     private var renderedCount = 0L
     private var collecting = false
     private fun presentation() {
@@ -209,7 +209,6 @@ internal class RtcReceiver(
         pc = connection
         connection.setAudioPlayout(false)
         started = SystemClock.elapsedRealtime()
-        previousAt = started
         connection.setRemoteDescription(object : DescriptionObserver() {
             override fun onSetSuccess() = post {
                 connection.createAnswer(object : DescriptionObserver() {
@@ -276,22 +275,28 @@ internal class RtcReceiver(
         } catch (_: RuntimeException) { null }
     }
     fun captureState(value: HostAudioStats) = audio.capture(value)
+    fun resetVideoSamples() {
+        sampleGeneration++
+        previousVideo = null
+    }
+
     fun poll() {
         val current = pc ?: return
         if (closed || collecting) return
         collecting = true
         val generation = audio.generation
+        val videoGeneration = sampleGeneration
         current.getStats(RTCStatsCollectorCallback { report -> post {
             collecting = false
             val now = SystemClock.elapsedRealtime()
-            val elapsed = (now - previousAt).coerceAtLeast(1)
             fun inbound(kind: String) = report.statsMap.values.firstOrNull {
                 it.type == "inbound-rtp" && (it.members["kind"] == kind || it.members["mediaType"] == kind)
             }
             if (audioAllowed) audio.sample(inbound("audio")?.let(::inboundAudio), generation)
-            val video = inbound("video")?.members ?: return@post
-            fun number(key: String) = (video[key] as? Number)?.toDouble() ?: 0.0
-            val decoded = number("framesDecoded").toLong()
+            if (videoGeneration != sampleGeneration) return@post
+            val inboundVideo = inbound("video") ?: return@post
+            val video = inboundVideo.members
+            val sample = videoSample(inboundVideo, now, renderedCount)
             val name = video["decoderImplementation"]?.toString().orEmpty()
             val mime = report.statsMap[video["codecId"]]?.members?.get("mimeType")?.toString()?.lowercase()
             val received = when (mime) {
@@ -302,16 +307,12 @@ internal class RtcReceiver(
                 name.contains("goldfish", true) || name.contains("ranchu", true) -> "模拟器 $name"
                 match?.hardware == true -> "硬解 $name"
                 match?.software == true -> "系统软解 $name"
-                decoded > 0 && (choice.path == "software" ||
+                (sample.decoded ?: 0) > 0 && (choice.path == "software" ||
                     (choice.path == "auto" && choice.codec == "av1" && name.equals("dav1d", true))) -> "WebRTC 软解 $name"
                 else -> "解码路径未确认 $name"
             }
-            val buffer = 1000 * number("jitterBufferDelay") / number("jitterBufferEmittedCount").coerceAtLeast(1.0)
-            stats("$received · $path · 首帧 $firstMs ms\n解码 ${(decoded-previousDecoded)*1000/elapsed} / 渲染 ${renderedCount*1000/elapsed} fps · " +
-                "抖动 ${(number("jitter")*1000).toInt()} ms · 缓冲均值 ${buffer.toInt()} ms · 丢包 ${number("packetsLost").toLong()}")
-            previousAt = now
-            previousDecoded = decoded
-            renderedCount = 0
+            stats(sample.performance(previousVideo, received, path, firstMs, video))
+            previousVideo = sample
         } })
     }
     override fun onRemoveTrack(receiver: RtpReceiver) {

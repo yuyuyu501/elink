@@ -224,4 +224,24 @@ class RemoteControlsTest {
         for (old in 0..2) assertEquals(old, remoteOrientation(old))
         for (invalid in listOf(null, -1, 3, "0", 0L, false)) assertEquals(1, remoteOrientation(invalid))
     }
+
+    @Test fun mappingEditorAndInputSubpageNeverDisconnectOrEnableTheViewerCanvas() {
+        val state = RemoteControlsState()
+        state.show(ControlPage.INPUT)
+        state.mapping(true)
+        state.back(false, { fail() }, { fail() })
+        assertFalse(state.mappingPage)
+        assertTrue(state.panelOpen)
+        state.mapping(true)
+        state.show(ControlPage.DISPLAY)
+        assertFalse(state.mappingPage)
+        state.close()
+        state.mapping(true) // Docked keyboard keeps the live canvas until the editor opens.
+        assertTrue(state.canvasEnabled(true))
+        state.editMapping()
+        assertFalse(state.mappingPage); assertFalse(state.canvasEnabled(true))
+        assertFalse(state.canvasEnabled(false))
+        state.back(false, { fail() }, { fail() })
+        assertTrue(state.canvasEnabled(true)); assertFalse(state.canvasEnabled(false))
+    }
 }

@@ -25,6 +25,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -42,6 +43,9 @@ internal fun RemoteScreen(session: RemoteSession) {
     var keyboardRequested by remember(session) { mutableStateOf(false) }
     var canvas by remember { mutableStateOf<RemoteCanvas?>(null) }
     val prefs = session.prefs
+    var showPerformance by remember(session) { mutableStateOf(prefs.showPerformance) }
+    var gameEnabled by remember(session) { mutableStateOf(prefs.showGameKeys) }
+    val editing = session.controlling && controls.layer == ControlLayer.EDIT_MAPPING
     var preferred by remember(session) { mutableStateOf(prefs.mode) }
     val fallback = preferred == InputMode.TABLET_TOUCH && !session.touchAvailable
     val inputMode = if (fallback) InputMode.SCREEN_TOUCH else preferred
@@ -112,6 +116,8 @@ internal fun RemoteScreen(session: RemoteSession) {
     LaunchedEffect(session.controlling) {
         if (!session.controlling) {
             keyboardRequested = false
+            controls.mapping(false)
+            if (controls.layer == ControlLayer.EDIT_MAPPING) controls.close()
             if (controls.panelOpen && controls.page == ControlPage.INPUT) controls.show(ControlPage.PICTURE)
         }
     }
@@ -123,6 +129,8 @@ internal fun RemoteScreen(session: RemoteSession) {
             bounds.width() to bounds.height()
         } else config.screenWidthDp to config.screenHeightDp
     }
+    val portrait = windowSize.first < windowSize.second
+    var layoutKeys by remember(session, portrait) { mutableStateOf(prefs.gameLayout(portrait)) }
     val docked = useKeypad(windowSize.first, windowSize.second, session.video.takeIf { session.hasVideoSize }, session.showing)
     val homePage = if (session.controlling) ControlPage.INPUT else null
     var dockPage by remember(session) { mutableStateOf(homePage) }
@@ -133,6 +141,7 @@ internal fun RemoteScreen(session: RemoteSession) {
     LaunchedEffect(docked, windowSize, session.video) {
         canvas?.cancelInput()
         if (docked && controls.panelOpen) controls.close()
+        controls.mapping(false)
         canvas?.requestFocus()
     }
     BackHandler {
@@ -144,11 +153,16 @@ internal fun RemoteScreen(session: RemoteSession) {
         val density = LocalDensity.current
         val heightPx = constraints.maxHeight
         val dockPx = dockHeightPx(heightPx, with(density) { 48.dp.roundToPx() }, dockPage, docked, typing, adjusting)
-        val videoHeight = with(density) { (heightPx - dockPx).toDp() }
+        val area = GameArea(constraints.maxWidth, heightPx - dockPx, density.density)
+        val videoHeight = with(density) { area.height.toDp() }
         val pageContent: @Composable (ControlPage, Dp?) -> Unit = { page, inputHeight ->
             when (page) {
                 ControlPage.PICTURE -> PicturePage(session)
                 ControlPage.DISPLAY -> {
+                    SwitchRow("性能叠加", showPerformance) {
+                        showPerformance = it
+                        prefs.showPerformance = it
+                    }
                     val fit = when {
                         fill -> "填充窗口"
                         viewport != Viewport() -> "自定义缩放"
@@ -164,6 +178,20 @@ internal fun RemoteScreen(session: RemoteSession) {
                     OrientationRow(orientation) { orientation = it; prefs.orientation = it }
                 }
                 ControlPage.INPUT -> InputPage(session, controls, inputMode, inputHeight,
+                    gameEnabled = gameEnabled,
+                    onGameEnabled = {
+                        canvas?.cancelInput()
+                        gameEnabled = it
+                        prefs.showGameKeys = it
+                        if (it && !docked) controls.close()
+                        canvas?.requestFocus()
+                    },
+                    onMapping = {
+                        canvas?.cancelInput()
+                        controls.mapping(true)
+                        canvas?.requestFocus()
+                    },
+                    onEdit = { canvas?.cancelInput(); controls.editMapping() },
                     onMode = { preferred = it; prefs.mode = it },
                     onKeyboard = {
                         if (session.textAllowed) {
@@ -180,42 +208,43 @@ internal fun RemoteScreen(session: RemoteSession) {
         session.renderer?.let { renderer ->
             key(renderer) {
                 val aspect = session.video.aspect
+                val ratio = area.width.toFloat() / area.height.coerceAtLeast(1)
+                val scale = if (fill && ratio > 0) Viewport(max(ratio / aspect, aspect / ratio)) else viewport
+                val rect = scale.bounds(area.width, area.height, aspect)
                 Box(Modifier.fillMaxWidth().height(videoHeight).clipToBounds()) {
+                    // The renderer and the canvas use the same bounds, including negative crop offsets.
                     Box(Modifier.layout { measurable, constraints ->
-                        val w = constraints.maxWidth
-                        val h = constraints.maxHeight
-                        val ratio = w.toFloat() / h.coerceAtLeast(1)
-                        val scale = if (fill && ratio > 0) Viewport(max(ratio/aspect, aspect/ratio)) else viewport
-                        val rect = scale.bounds(w, h, aspect)
                         val child = measurable.measure(Constraints.fixed(rect.width, rect.height))
-                        layout(w,h) { child.place(rect.left, rect.top) }
+                        layout(constraints.maxWidth, constraints.maxHeight) { child.place(rect.left, rect.top) }
                     }) {
-                        // The output owns both render paths; keep one viewport and touch transform during a handover.
                         AndroidView(factory = { renderer }, modifier = Modifier.fillMaxSize(),
                             onRelease = { if (session.renderer !== it) it.close() })
-                        if (controls.canvasEnabled(session.controlling)) {
-                            AndroidView(
-                                factory = { context ->
-                                    RemoteCanvas(context, session).also { view ->
-                                        canvas = view
-                                        view.post {
-                                            if (view.isAttachedToWindow && canvas === view &&
-                                                controls.canvasEnabled(session.controlling)) {
-                                                view.requestFocus()
-                                                if (keyboardRequested) {
-                                                    keyboardRequested = false
-                                                    view.showKeyboard()
-                                                }
+                    }
+                    if (controls.canvasEnabled(session.controlling)) {
+                        AndroidView(
+                            factory = { context ->
+                                GameOverlay(context, session).also { overlay ->
+                                    val view = overlay.canvas
+                                    canvas = view
+                                    view.post {
+                                        if (view.isAttachedToWindow && canvas === view &&
+                                            controls.canvasEnabled(session.controlling)) {
+                                            view.requestFocus()
+                                            if (keyboardRequested) {
+                                                keyboardRequested = false
+                                                view.showKeyboard()
                                             }
                                         }
                                     }
-                                },
-                                modifier = Modifier.fillMaxSize(),
-                                onRelease = { if (canvas === it) canvas = null },
-                                update = { it.geometry = session.video; it.inputMode = inputMode }
-                            )
-                        }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize(),
+                            onRelease = { if (canvas === it.canvas) canvas = null },
+                            update = { it.update(rect, inputMode, area,
+                                if (gameEnabled && !typing) layoutKeys else emptyList()) }
+                        )
                     }
+                    if (session.showing && showPerformance && !editing) PerformanceOverlay(session)
                     if (adjusting) Box(Modifier.fillMaxSize().pointerInput(aspect) {
                         detectTransformGestures { center, pan, scale, _ ->
                             viewport = viewport.transform(size.width, size.height, aspect, center.x, center.y, pan.x, pan.y, scale)
@@ -232,6 +261,19 @@ internal fun RemoteScreen(session: RemoteSession) {
                 CircularProgressIndicator()
                 if (session.canRevoke) TextButton(session::watchOnly) { Text("退出控制", color = Color.White) }
                 TextButton(session::disconnect) { Text("取消连接", color = Color.White) }
+            }
+        } else if (editing) {
+            key(portrait) {
+                GameMappingEditor(layoutKeys, area, docked, remember { prefs.shortcuts + commonShortcuts },
+                    cancel = controls::close) { saved ->
+                    prefs.saveGameLayout(portrait, saved)
+                    layoutKeys = saved
+                    controls.close()
+                    if (!gameEnabled) {
+                        if (!docked) controls.show(ControlPage.INPUT)
+                        controls.mapping(true)
+                    }
+                }
             }
         } else if (adjusting) {
             Surface(Modifier.align(Alignment.BottomCenter).padding(12.dp),
@@ -250,6 +292,7 @@ internal fun RemoteScreen(session: RemoteSession) {
                         key(windowSize, session.video) {
                             ControlPages(session, pages, dockPage, true, { next ->
                                 canvas?.cancelInput()
+                                controls.mapping(false)
                                 dockPage = if (!session.controlling && next == dockPage) null else next
                                 canvas?.requestFocus()
                             }, pageContent)
@@ -268,6 +311,15 @@ internal fun RemoteScreen(session: RemoteSession) {
             }
         }
     }
+}
+
+@Composable
+private fun PerformanceOverlay(session: RemoteSession) {
+    // A plain text background, not a Surface: keep touches available to the canvas underneath.
+    Text(performanceText(session.performance, session.video.takeIf { session.hasVideoSize }, session.rttMs),
+        Modifier.padding(8.dp)
+            .background(Color(0xB3111927), RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 5.dp),
+        color = Color.White, fontSize = 11.sp, lineHeight = 15.sp)
 }
 
 @Composable

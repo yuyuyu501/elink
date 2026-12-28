@@ -20,8 +20,8 @@ android {
         applicationId = "com.elink.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.7.16"
+        versionCode = 12
+        versionName = "0.7.17"
         buildConfigField("String", "WEBRTC_VERSION", "\"$webRtcVersion\"")
     }
     signingConfigs {
