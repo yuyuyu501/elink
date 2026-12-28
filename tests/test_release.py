@@ -3,15 +3,209 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from scripts import release
+from scripts import package_android, release, smoke_android_release
+
+
+class AndroidPackageTests(unittest.TestCase):
+    INIT = b"  Class descriptor  : 'Lorg/jni_zero/JniInit;'\n"
+    FACTORY = b"  Class descriptor  : 'Lorg/webrtc/PeerConnectionFactory;'\r\n"
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        outputs = self.root / "frontend/android/app/build/outputs"
+        self.apk = outputs / "apk/release/app-release.apk"
+        self.aab = outputs / "bundle/release/app-release.aab"
+        self.artifacts = self.root / "out/artifacts/elink-android-universal"
+        # Fixture bytes stand in for dexdump output: no Android SDK needed in unit tests.
+        self.tool = self.enterContext(patch.object(subprocess, "run", side_effect=self.dump))
+
+    @staticmethod
+    def dump(args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, args[-1].read_bytes(), b"")
+
+    def archive(self, path, entries):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w") as z:
+            for name, data in entries.items():
+                z.writestr(name, data)
+
+    def package(self):
+        with (
+            patch.object(package_android, "ROOT", self.root),
+            patch.object(package_android, "check_version"),
+            patch.object(package_android, "inspect_apk", return_value={}),
+            patch.object(subprocess, "check_output", return_value="jar verified."),
+            patch.dict(
+                os.environ,
+                ANDROID_HOME=str(self.root),
+                ELINK_ANDROID_CERT_SHA256="a" * 64,
+                GITHUB_SHA="abc",
+                GITHUB_RUN_ID="42",
+                GITHUB_RUN_ATTEMPT="1",
+            ),
+        ):
+            package_android.main()
+
+    def test_split_dex_and_separate_verification_results(self):
+        self.archive(self.apk, {"classes.dex": self.FACTORY, "classes2.dex": self.INIT})
+        self.archive(self.aab, {"base/dex/classes.dex": self.INIT + self.FACTORY})
+        self.package()
+        jni = json.loads((self.artifacts / "verification.json").read_text("utf-8"))["jni"]
+        self.assertEqual(jni["apk"]["dex_count"], 2)
+        self.assertEqual(jni["aab"]["dex_count"], 1)
+        for result in jni.values():
+            self.assertEqual(set(result["classes"]), package_android.JNI_CLASSES)
+
+    def test_either_bad_package_blocks_copy(self):
+        false_match = (
+            b"string: 'Lorg/jni_zero/JniInit;'\nClass descriptor : 'Lorg/jni_zero/JniInit2;'\n"
+        )
+        for bad in (self.apk, self.aab):
+            with self.subTest(bad=bad.name):
+                for path, prefix in ((self.apk, ""), (self.aab, "base/dex/")):
+                    self.archive(
+                        path,
+                        {
+                            prefix + "classes.dex": self.FACTORY
+                            + (false_match if bad == path else self.INIT),
+                            "feature/dex/classes.dex": self.INIT,
+                            "assets/classes.dex": self.INIT,
+                        },
+                    )
+                with self.assertRaisesRegex(ValueError, bad.name + ".*JniInit"):
+                    self.package()
+                self.assertFalse(self.artifacts.exists())
+
+    def test_reject_bad_archive_missing_primary_empty_dex_or_missing_factory(self):
+        for entries, reason in (
+            ({}, "missing classes.dex"),
+            ({"classes2.dex": self.INIT}, "missing classes.dex"),
+            ({"classes.dex": b""}, "no DEX class"),
+            ({"classes.dex": self.INIT}, "PeerConnectionFactory"),
+        ):
+            with self.subTest(reason=reason):
+                self.archive(self.apk, entries)
+                with self.assertRaisesRegex(ValueError, reason):
+                    package_android.inspect_jni(self.apk, self.root)
+        self.apk.write_bytes(b"not a zip")
+        with self.assertRaisesRegex(ValueError, "app-release.apk/archive"):
+            package_android.inspect_jni(self.apk, self.root)
+
+    def test_check_every_dex_and_fail_closed_if_tool_fails(self):
+        self.archive(
+            self.aab,
+            {"base/dex/classes.dex": self.FACTORY + self.INIT, "base/dex/classes2.dex": b"corrupt"},
+        )
+        self.tool.side_effect = [
+            subprocess.CompletedProcess([], 0, self.FACTORY + self.INIT, b""),
+            subprocess.CompletedProcess([], 1, b"", b"bad checksum"),
+        ]
+        with self.assertRaisesRegex(ValueError, "aab/base/dex/classes2.dex.*bad checksum"):
+            package_android.inspect_jni(self.aab, self.root)
+        for error in (FileNotFoundError("dexdump"), subprocess.TimeoutExpired("dexdump", 90)):
+            self.tool.side_effect = error
+            with self.assertRaisesRegex(ValueError, "DEX inspection failed"):
+                package_android.inspect_jni(self.aab, self.root)
+
+
+class AndroidSmokeTests(unittest.TestCase):
+    VIEW = [
+        "discovery",
+        "initialized",
+        "request",
+        "ready",
+        "role:view",
+        "h264",
+        "offer",
+        "answer",
+        "active",
+        "first-frame",
+        "bye",
+        "bye_ack",
+        "idle",
+    ]
+    STATS = "EglRenderer: Duration: 4001 ms. Frames received: 100. Dropped: 1. Rendered: 99. Render fps: 24.7.\n"
+
+    def test_render_intervals_require_this_attempts_first_frame_and_same_process(self):
+        check = smoke_android_release.check_render
+        self.assertEqual(check(self.STATS * 2, "1", "1"), [])
+        log = self.STATS + "Reporting first rendered frame.\n" + self.STATS * 2
+        self.assertEqual(check(log, "1", "1"), [99, 99])
+        for error, pid in (
+            ("", "2"),
+            ("", ""),
+            ("Fatal signal 4", "1"),
+            ("ClassNotFoundException: org.jni_zero.JniInit", "1"),
+            ("FATAL EXCEPTION", "1"),
+        ):
+            with self.assertRaises(ValueError):
+                check(log + error, "1", pid)
+
+    def test_no_debug_apk_or_physical_device_install(self):
+        smoke = smoke_android_release
+        with self.assertRaisesRegex(ValueError, "emulator"):
+            smoke.Emulator(Path("sdk"), "physical")
+        device = smoke.Emulator(Path("sdk"), "emulator-5554")
+        badging = b"package: name='com.elink.client' versionCode='10' versionName='0.7.15'\napplication-debuggable\n"
+        with (
+            patch.object(subprocess, "check_output", return_value=badging),
+            patch.object(device, "adb") as adb,
+        ):
+            with self.assertRaisesRegex(ValueError, "non-debuggable"):
+                device.install(Path("debug.apk"), Path("tools"), {})
+            adb.assert_not_called()
+
+    def test_failed_reconnect_cannot_reuse_cold_start_events(self):
+        device = smoke_android_release.Emulator(Path("sdk"), "emulator-5554")
+        report = {"attempts": []}
+
+        def attempt(role, reconnect, announcement, record):
+            if reconnect:
+                self.assertEqual(record["events"], [])
+                raise ValueError("Missing first-frame")
+            record["events"].append("first-frame")
+
+        with patch.object(device, "attempt", side_effect=attempt), patch("builtins.print"):
+            with self.assertRaisesRegex(ValueError, "first-frame"):
+                device.exercise(b"", report)
+        self.assertTrue(report["attempts"][0]["ok"])
+        self.assertFalse(report["attempts"][1].get("ok", False))
+
+    def test_both_roles_and_failed_reconnect(self):
+        check = smoke_android_release.check_attempt
+        check(self.VIEW, [99, 120], "view")
+        control = ["role:control" if e == "role:view" else e for e in self.VIEW]
+        check(
+            control + ["control-enabled", "control-input", "focus-acquired"], [99, 120], "control"
+        )
+        for events, frames, role in (
+            (self.VIEW[:9], [], "view"),
+            (self.VIEW, [], "view"),
+            (self.VIEW, [100], "view"),
+            (self.VIEW, [100, 0, 100], "view"),
+            (self.VIEW[:-1], [99, 100], "view"),
+            (self.VIEW + ["control-input"], [100, 100], "view"),
+            (self.VIEW + ["control-enabled"], [100, 100], "view"),
+            (control, [100, 100], "view"),
+            (control, [100, 100], "control"),
+            (control + ["control-enabled", "control-input"], [100, 100], "control"),
+            (self.VIEW + ["role:control"], [100, 100], "view"),
+        ):
+            with (
+                self.subTest(events=events, frames=frames, role=role),
+                self.assertRaises(ValueError),
+            ):
+                check(events, frames, role)
 
 
 class ReleaseTests(unittest.TestCase):

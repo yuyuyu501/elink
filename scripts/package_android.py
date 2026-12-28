@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
+import zipfile
 from pathlib import Path
 
 from scripts.release import (
@@ -17,6 +19,48 @@ from scripts.release import (
     require,
     write_json,
 )
+
+JNI_CLASSES = {"Lorg/jni_zero/JniInit;", "Lorg/webrtc/PeerConnectionFactory;"}
+
+
+def inspect_jni(package: Path, tools: Path) -> dict:
+    """Check class definitions in the installed base module, not constant-pool references."""
+    prefix = {".apk": "", ".aab": "base/dex/"}[package.suffix]
+    dexdump = tools / ("dexdump.exe" if os.name == "nt" else "dexdump")
+    found = set()
+    member = "archive"
+    try:
+        with zipfile.ZipFile(package) as archive, tempfile.TemporaryDirectory() as tmp:
+            dex = Path(tmp) / "classes.dex"
+            members = [
+                info
+                for info in archive.infolist()
+                if re.fullmatch(prefix + r"classes(?:[2-9]|[1-9][0-9]+)?\.dex", info.filename)
+            ]
+            require(
+                any(i.filename == prefix + "classes.dex" for i in members),
+                f"{package.name}: missing {prefix}classes.dex",
+            )
+            for info in members:
+                member = info.filename
+                with archive.open(info) as source, dex.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+                result = subprocess.run([dexdump, "-n", dex], capture_output=True, timeout=90)
+                if result.returncode:
+                    reason = result.stderr.decode(errors="replace").strip()[-500:]
+                    raise ValueError(
+                        f"{package.name}/{member}: dexdump failed ({result.returncode}): {reason}"
+                    )
+                definitions = re.findall(
+                    rb"(?m)^[ \t]*Class descriptor[ \t]*:[ \t]*'([^']+)'[ \t\r]*$", result.stdout
+                )
+                require(definitions, f"{package.name}/{member}: no DEX class definitions")
+                found.update(c for c in JNI_CLASSES if c.encode() in definitions)
+    except (OSError, zipfile.BadZipFile, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"{package.name}/{member}: DEX inspection failed: {exc}") from exc
+    missing = sorted(JNI_CLASSES - found)
+    require(not missing, f"{package.name}: missing JNI classes: {', '.join(missing)}")
+    return {"dex_count": len(members), "classes": sorted(found)}
 
 
 def inspect_apk(badging: str, certificates: str, bundle_cert: str, expected: str) -> dict:
@@ -66,6 +110,7 @@ def main() -> None:
         run("keytool", "-printcert", "-jarfile", aab),
         os.environ["ELINK_ANDROID_CERT_SHA256"],
     )
+    report["jni"] = {"apk": inspect_jni(apk, tools), "aab": inspect_jni(aab, tools)}
     report.update(
         platform="android-universal",
         version=__version__,

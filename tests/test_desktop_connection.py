@@ -1229,8 +1229,19 @@ class CodecConnectionTests(unittest.TestCase):
         self.assertEqual(media.starts[-1].mobile_avc_level, 0)
         self.assertFalse(host._send.call_args.kwargs["control"])
         self.assertNotIn("mobile_avc_level", host._send.call_args.kwargs)
+        # The same Qt tick can send a heartbeat immediately after the failure reply.
+        before_failure = host._send.call_count
         host._message(samples["video_media_failed"])
-        wait_until(lambda: host._send.call_args.args[0] == "candidate_failed")
+
+        def replies():
+            return [
+                (call.args[0], call.kwargs.get("revision"))
+                for call in host._send.call_args_list[before_failure:]
+                if call.args[0] != "ping"
+            ]
+
+        wait_until(replies)
+        self.assertEqual(replies(), [("candidate_failed", 2)])
         host._message(dict(samples["video_restore"], revision=4))
         self.assertEqual(len(media.starts), 2)
         host._message(samples["video_restore"])
