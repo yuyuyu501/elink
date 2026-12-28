@@ -131,7 +131,13 @@ class MainWindow(QMainWindow):
     update_result = Signal(object, str)
     update_progress = Signal(int, int)
 
-    def __init__(self, root: Path | None = None, *, auto_refresh: bool = True) -> None:
+    def __init__(
+        self,
+        root: Path | None = None,
+        *,
+        auto_refresh: bool = True,
+        instance_id: str | None = None,
+    ) -> None:
         super().__init__()
         self.root = root or user_settings.data_dir()
         self.service = SessionService(self)
@@ -157,10 +163,11 @@ class MainWindow(QMainWindow):
         self.update_result.connect(self._update_finished)
         self.update_progress.connect(self._download_progress)
         self.ui_settings = user_settings.load_ui()
-        self.discovery = DiscoveryService(self)
+        self.discovery = DiscoveryService(self, instance_id=instance_id)
         self.discovery.set_name(self.ui_settings.device_name)
         self.discovery.peers_changed.connect(self._on_peers)
         self.discovery.status_changed.connect(self._on_discovery_status)
+        self.discovery.issue_changed.connect(self._on_discovery_issue)
         app = QApplication.instance()
         if app is not None:
             app.setQuitOnLastWindowClosed(False)
@@ -311,8 +318,7 @@ class MainWindow(QMainWindow):
         self.devices_page = DevicesPage(local_name=self.discovery.name)
         self.settings_page = SettingsPage(self.root)
 
-        self.notice_bar = NoticeBar()
-        layout.addWidget(self.notice_bar)
+        self.notice_bar = NoticeBar(container)
         self._share_slot = QVBoxLayout()
         layout.addLayout(self._share_slot)
         layout.addSpacing(4)
@@ -536,7 +542,7 @@ class MainWindow(QMainWindow):
             state, state
         )
         self.status_dot.set_tone(tone)
-        self.status_label.setText(f"{text}{' · ' + detail if detail else ''}")
+        self.status_label.setText(f"{text} · {detail}" if detail and state != "error" else text)
         self.title_bar.status_hint.setText(text)
 
         if self._stream_window is not None:
@@ -660,6 +666,7 @@ class MainWindow(QMainWindow):
         self._close_picture_dialog()
         if self._stream_window is None:
             return
+        self._stream_window.notice.transfer_to(self.notice_bar)
         self._stream_window = None
         self._disconnect_session()
         self._show_device_list()
@@ -670,6 +677,7 @@ class MainWindow(QMainWindow):
         self._close_picture_dialog()
         window, self._stream_window = self._stream_window, None
         if window is not None:
+            window.notice.transfer_to(self.notice_bar)
             window.close()
 
     def _toggle_stats_overlay(self, enabled: bool) -> None:
@@ -680,14 +688,6 @@ class MainWindow(QMainWindow):
             self._stream_window.set_stats_visible(self._stats_overlay_enabled)
         if self._stats_overlay_enabled:
             self._update_stats_overlay()
-
-    def _release_viewer_input(self) -> None:
-        if self._active_mode != "viewer" or not self.service.running:
-            self.notice_bar.show_message("释放输入仅在观看会话中可用。", "warn")
-            return
-        if self._stream_window is not None:
-            self._stream_window.release_input()
-        self.log("已释放键鼠输入（F8）", "info")
 
     def _on_control(self, text: str) -> None:
         self.control_label.setText(text or "控制通道未连接")
@@ -709,8 +709,7 @@ class MainWindow(QMainWindow):
         if not name or name == self.discovery.name:
             return
         updated = replace(self.ui_settings, device_name=name)
-        if not user_settings.save(self._host_settings, self._viewer_settings, updated):
-            self.notice_bar.show_message("设备名称保存失败", "error")
+        if not self._persist_ui(updated, error="设备名称保存失败"):
             return
         self.ui_settings = updated
         self.discovery.set_name(name)
@@ -734,8 +733,12 @@ class MainWindow(QMainWindow):
     def _on_discovery_status(self, message: str) -> None:
         enabled = self.discovery.running
         self.devices_page.set_discovery_state(enabled)
-        if "不可用" in message:
-            self.notice_bar.show_message(message, "error")
+
+    def _on_discovery_issue(self, message: str) -> None:
+        if message:
+            self.notice_bar.show_message(message, "error", source="discovery")
+        else:
+            self.notice_bar.resolve("discovery")
 
     def _sync_discovery_hosting(self, state: str | None = None) -> None:
         if state is None:
@@ -816,10 +819,13 @@ class MainWindow(QMainWindow):
             != QMessageBox.StandardButton.Yes
         ):
             return
+        self.notice_bar.resolve("allowlist")
         if self.connection.clear_share_allowlist():
             self.notice_bar.show_message("已清除本机白名单", "info")
         else:
-            self.notice_bar.show_message("未能清除本机白名单，请检查文件访问权限。", "error")
+            self.notice_bar.show_message(
+                "未能清除本机白名单，请检查文件访问权限。", "error", source="allowlist"
+            )
 
     def _host_input_changed(self, enabled):
         if self._loading_settings:
@@ -976,8 +982,7 @@ class MainWindow(QMainWindow):
 
     def _save_picture_preference(self) -> None:
         self._viewer_settings = self.connection.merge_device_preferences(self._viewer_settings)
-        if not user_settings.save(self._host_settings, self._viewer_settings, self.ui_settings):
-            self.notice_bar.show_message("画面设置保存失败", "error")
+        self._persist_ui(error="画面设置保存失败")
 
     def _picture_applied(self, picture: dict) -> None:
         if self.connection._peer:
@@ -996,7 +1001,7 @@ class MainWindow(QMainWindow):
             and self.connection.role == "viewer"
             and self.connection.phase not in {"idle", "stopping"}
         ):
-            self._release_viewer_input()
+            self._stream_window.release_input()
             picture, options = self.connection.picture_preferences
             self._stream_window.load_picture(
                 picture or saved_picture(self._viewer_settings), self.connection, options
@@ -1014,7 +1019,8 @@ class MainWindow(QMainWindow):
             return
         if self._picture_dialog is not None:
             return
-        self._release_viewer_input()
+        if self._stream_window is not None:
+            self._stream_window.release_input()
         picture, _ = self.connection.picture_preferences
         dialog = PictureDialog(
             picture or saved_picture(self._viewer_settings), self, connection=self.connection
@@ -1102,6 +1108,7 @@ class MainWindow(QMainWindow):
 
         if self._update_worker is not None or self._exit_requested:
             return
+        self.notice_bar.resolve("update")
         self.settings_page.set_update_busy("正在检测更新…", busy=True)
         previews = self.ui_settings.update_previews
         self._run_update_task("check", lambda: updates.check_release(previews))
@@ -1121,7 +1128,8 @@ class MainWindow(QMainWindow):
         if self._exit_requested:
             return
         if error:
-            self.settings_page.set_update_busy(error)
+            self.settings_page.set_update_busy("")
+            self.notice_bar.show_message(error, "error", source="update")
             return
         if self._update_stage == "check":
             if result is None:
@@ -1171,7 +1179,8 @@ class MainWindow(QMainWindow):
             try:
                 (self._update_workspace / "armed").write_text("ready", encoding="ascii")
             except OSError as exc:
-                self.settings_page.set_update_busy(f"启动更新失败：{exc}")
+                self.settings_page.set_update_busy("")
+                self.notice_bar.show_message(f"启动更新失败：{exc}", "error", source="update")
                 return
             self.request_exit()
 
@@ -1180,10 +1189,16 @@ class MainWindow(QMainWindow):
         if not tray_available:
             self.ui_settings.close_to_tray = False
         self.settings_page.set_tray_available(tray_available)
-        self.settings_page.set_startup_available(startup.supports_startup())
-        actual_startup = startup.is_enabled()
-        self.ui_settings.start_on_login = actual_startup
-        self.settings_page.set_startup_state(actual_startup)
+        supported = startup.supports_startup()
+        self.settings_page.set_startup_available(supported)
+        if supported:
+            result = startup.read_state()
+            if result.enabled is not None:
+                self.ui_settings.start_on_login = result.enabled
+            if result.error:
+                self.notice_bar.show_message(result.error, "warn", source="startup")
+        else:
+            self.ui_settings.start_on_login = False
         self.settings_page.set_ui(self.ui_settings)
         self._setup_tray(self.ui_settings.close_to_tray)
         if "host" in detect().desktop_roles:
@@ -1194,21 +1209,34 @@ class MainWindow(QMainWindow):
         self._sync_discovery_hosting("idle")
         self._persist_ui()
 
-    def _persist_ui(self) -> None:
-        user_settings.save(self._host_settings, self._viewer_settings, self.ui_settings)
+    def _persist_ui(
+        self, ui: user_settings.UiSettings | None = None, *, error: str = "设置保存失败"
+    ) -> bool:
+        saved = user_settings.save(
+            self._host_settings, self._viewer_settings, ui or self.ui_settings
+        )
+        if saved:
+            self.notice_bar.resolve("settings")
+            if self._stream_window is not None:
+                self._stream_window.notice.resolve("settings")
+        else:
+            self._notice_target().show_message(error, "error", source="settings")
+        return saved
 
     def _change_startup(self, enabled: bool) -> None:
         if not startup.supports_startup():
             self.settings_page.set_startup_state(False)
             self.notice_bar.show_message("当前平台不支持开机自启动。", "warn")
             return
-        ok = startup.set_enabled(enabled)
-        if not ok:
-            self.settings_page.set_startup_state(not enabled)
-            self.notice_bar.show_message("开机自启动设置失败：请检查当前用户权限。", "error")
+        result = startup.set_enabled(enabled)
+        if result.enabled is not None:
+            self.ui_settings.start_on_login = result.enabled
+            self._persist_ui()
+        self.settings_page.set_startup_state(self.ui_settings.start_on_login)
+        if not result.success:
+            self.notice_bar.show_message(result.error, "error", source="startup")
             return
-        self.ui_settings.start_on_login = enabled
-        self._persist_ui()
+        self.notice_bar.resolve("startup")
         self.log("开机自启动已" + ("开启" if enabled else "关闭"), "info")
 
     def _change_tray(self, enabled: bool) -> None:
@@ -1327,6 +1355,12 @@ class MainWindow(QMainWindow):
             self.showMaximized()
 
     # ---- 工具 ----
+    def _notice_target(self) -> NoticeBar:
+        stream = self._stream_window
+        if stream and stream.isVisible() and not stream.isMinimized():
+            return stream.notice
+        return self.notice_bar
+
     def log(
         self, message: str, level: str = "info", *, fault_id: str = "", source: str = "local"
     ) -> None:
@@ -1337,10 +1371,7 @@ class MainWindow(QMainWindow):
                 message, fault_id=fault_id, source=source, context=self.service.error_context
             )
         if level in {"warn", "error"}:
-            self.notice_bar.show_message(message, level)
-            if self._stream_window is not None:
-                self._stream_window.notice.show_message(message, level)
-                self._stream_window._layout()
+            self._notice_target().show_message(message, level, source=fault_id)
 
     def _snapshot(self, frame: PreviewFrame) -> None:
         target = user_settings.captures_dir() / f"elink-{time.strftime('%Y%m%d-%H%M%S')}.png"

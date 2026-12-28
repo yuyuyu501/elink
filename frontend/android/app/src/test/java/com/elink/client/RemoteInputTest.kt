@@ -1,6 +1,7 @@
 package com.elink.client
 
 import android.view.KeyEvent
+import android.view.MotionEvent
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -137,5 +138,146 @@ class RemoteInputTest {
         assertEquals(65, virtualKey(KeyEvent.KEYCODE_A))
         assertEquals(123, virtualKey(KeyEvent.KEYCODE_F12))
         assertNull(virtualKey(KeyEvent.KEYCODE_BACK))
+    }
+
+    @Test fun completeKeyboardSeparatesExtendedKeysAndNumpad() {
+        val keys = keyboardKeys.values
+        val codes = keys.map { it.vk }.toSet()
+        for (range in listOf(48..57, 65..90, 96..105, 112..123, 33..40, 186..192, 219..222)) {
+            assertTrue(codes.containsAll(range.toList()))
+        }
+        assertEquals(setOf(false, true), keys.filter { it.vk == 13 }.map { it.extended }.toSet())
+        assertEquals(105, virtualKey(KeyEvent.KEYCODE_NUMPAD_9))
+        assertEquals(111, virtualKey(KeyEvent.KEYCODE_NUMPAD_DIVIDE))
+        for (code in listOf(37, 44, 45, 46, 91, 93, 111, 144)) assertTrue(extendedKey(code))
+        assertFalse(extendedKey(97))
+    }
+
+    @Test fun virtualChordsReleaseInReverseOrderAndCannotSurviveFocusLoss() {
+        val state = VirtualKeyState(input)
+        val ctrl = VirtualKey("Ctrl", 17)
+        val shift = VirtualKey("Shift", 16)
+        val letter = VirtualKey("a", 65)
+        state.down(1, listOf(ctrl)); state.down(2, listOf(letter))
+        assertFalse(state.active(ctrl))
+        assertTrue(sent.isEmpty())
+        input.start(true)
+        state.down(1, listOf(ctrl)); state.down(2, listOf(shift))
+        assertEquals(listOf(17, 16), keyEvents())
+        state.down(3, listOf(letter)); state.cancel(); state.release(3)
+        assertEquals(listOf(17, 16, 65, 65, 16, 17), events("key").map { it.getValue("key_code").jsonPrimitive.int })
+        assertEquals(listOf(true, true, true, false, false, false), events("key").map { it.getValue("pressed").jsonPrimitive.boolean })
+        assertFalse(state.active(letter) || state.active(ctrl) || state.active(shift))
+        state.down(1, listOf(ctrl)); state.down(2, listOf(letter)); input.stop(); state.cancel()
+        assertEquals(10, events("key").size)
+        assertFalse(input.active)
+    }
+
+    @Test fun releasingOneFingerCannotLatchOrReplayModifiers() {
+        input.start(false)
+        val state = VirtualKeyState(input)
+        state.down(1, listOf(vk(16)))
+        state.down(1, listOf(vk(16)))
+        state.down(2, listOf(vk(87)))
+        assertEquals(listOf(16, 87), keyEvents())
+        state.release(1); state.release(1)
+        assertTrue(state.active(vk(87)))
+        assertFalse(state.active(vk(16)))
+        state.release(2)
+        state.tap(listOf(vk(67)))
+        assertEquals(listOf(16, 87, -16, -87, 67, -67), keyEvents())
+        assertTrue(events("text").isEmpty())
+    }
+
+    private fun touchContacts() = events("touch").last().getValue("extra").jsonObject
+        .getValue("contacts").jsonArray.map { it.jsonObject }
+
+    @Test fun invalidSecondPointerCancelsAtBothLastCommittedPositions() {
+        input.start(false)
+        val touch = TouchInput(input)
+        touch.frame(MotionEvent.ACTION_DOWN, 7, mapOf(7 to center))
+        touch.frame(MotionEvent.ACTION_POINTER_DOWN, 2, mapOf(7 to Position(1, 2), 2 to Position(3, 4)))
+        touch.frame(MotionEvent.ACTION_MOVE, null, mapOf(7 to Position(50, 60), 2 to null))
+        val cancel = touchContacts()
+        assertEquals(listOf(1, 3), cancel.map { it.getValue("x").jsonPrimitive.int })
+        assertEquals(listOf(2, 4), cancel.map { it.getValue("y").jsonPrimitive.int })
+        assertTrue(cancel.all { it["phase"] == JsonPrimitive("cancel") })
+        touch.frame(MotionEvent.ACTION_POINTER_DOWN, 5, mapOf(5 to center))
+        touch.frame(MotionEvent.ACTION_UP, 7, mapOf(7 to center))
+        assertEquals(3, events("touch").size)
+        assertTrue(sent.all { it.first == "control" })
+    }
+
+    @Test fun partialLiftUsesOldPointAndIdsCanBeReusedOnlyInTheLiveEpoch() {
+        input.start(false)
+        val touch = TouchInput(input)
+        touch.frame(MotionEvent.ACTION_DOWN, 1, mapOf(1 to center))
+        touch.frame(MotionEvent.ACTION_POINTER_DOWN, 4, mapOf(1 to center, 4 to Position(4, 4)))
+        touch.frame(MotionEvent.ACTION_POINTER_UP, 1, mapOf(4 to Position(5, 5), 1 to null))
+        assertEquals(listOf(5, center.x), touchContacts().map { it.getValue("x").jsonPrimitive.int })
+        touch.frame(MotionEvent.ACTION_POINTER_DOWN, 1, mapOf(4 to center, 1 to center))
+        assertEquals(JsonPrimitive("down"), touchContacts().last()["phase"])
+        notify("input_expired", 1); notify("input_ready", 2)
+        touch.cancel()
+        assertEquals(4, events("touch").size)
+        touch.frame(MotionEvent.ACTION_DOWN, 1, mapOf(1 to center))
+        blocked = "control"
+        assertFalse(input.touch(listOf(TouchContact(1, 0, 0, "move"))))
+        assertFalse(input.active)
+        blocked = ""; input.start(false); touch.cancel()
+        assertEquals(5, events("touch").size)
+    }
+
+    @Test fun touchFailureOnlyDowngradesTheCurrentEpochOnceAndKeepsKeys() {
+        var failures = 0
+        input.onTouchFailure = { failures++ }
+        input.start(false)
+        notify("touch_failed", 0)
+        assertEquals(0, failures)
+        repeat(2) { notify("touch_failed", 1) }
+        assertEquals(1, failures)
+        assertFalse(input.touch(listOf(TouchContact(2, 1, 2, "down"))))
+        input.tapKey(87)
+        assertEquals(2, events("key").size)
+        assertTrue(events("mouse_button").isEmpty())
+    }
+
+    private fun keyEvents() = events("key").map {
+        val code = it.getValue("key_code").jsonPrimitive.int
+        if (it.getValue("pressed").jsonPrimitive.boolean) code else -code
+    }
+    private fun vk(code: Int) = keyboardKeys.getValue(code to extendedKey(code))
+
+    @Test fun independentGameFingersShareHeldKeysWithHardwareAndShortcuts() {
+        input.start(false)
+        val state = VirtualKeyState(input)
+        state.down(1, listOf(vk(87)))
+        state.down(2, listOf(vk(68)))
+        assertEquals(listOf(87, 68), keyEvents())
+        state.down(3, listOf(vk(32))); state.release(3)
+        state.down(4, listOf(vk(87))); state.release(2); state.release(1)
+        assertEquals(listOf(87, 68, 32, -32, -68), keyEvents())
+        input.key(87, true); state.release(4)
+        assertEquals(-68, keyEvents().last())
+        input.key(87, false)
+        state.down(5, listOf(vk(16)))
+        state.tap(listOf(vk(87), vk(16)))
+        assertEquals(listOf(-87, 16, 87, -87), keyEvents().takeLast(4))
+        state.cancel()
+        assertEquals(-16, keyEvents().last())
+        assertTrue(events("text").isEmpty())
+    }
+
+    @Test fun customChordsPrioritizeModifiersAndCannotReplayAcrossRecovery() {
+        input.start(false)
+        val state = VirtualKeyState(input)
+        state.tap(listOf(vk(83), vk(17), vk(16)))
+        assertEquals(listOf(17, 16, 83, -83, -16, -17), keyEvents())
+        state.down(1, listOf(vk(87), vk(68)))
+        notify("input_expired", 1); notify("input_ready", 2)
+        state.release(1); state.tap(listOf(vk(83)))
+        assertEquals(8, keyEvents().size)
+        VirtualKeyState(input).tap(listOf(vk(87), vk(68)))
+        assertEquals(listOf(87, 68, -68, -87), keyEvents().takeLast(4))
     }
 }

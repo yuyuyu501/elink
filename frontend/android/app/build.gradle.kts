@@ -4,6 +4,7 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val webRtcVersion = "137.7151.05"
 val androidKeystore = System.getenv("ELINK_ANDROID_KEYSTORE")
 val androidStorePassword = System.getenv("ELINK_ANDROID_STORE_PASSWORD")
 val androidKeyAlias = System.getenv("ELINK_ANDROID_KEY_ALIAS")
@@ -19,8 +20,9 @@ android {
         applicationId = "com.elink.client"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.7.14"
+        versionCode = 10
+        versionName = "0.7.15"
+        buildConfigField("String", "WEBRTC_VERSION", "\"$webRtcVersion\"")
     }
     signingConfigs {
         create("release") {
@@ -40,7 +42,10 @@ android {
             if (hasAndroidSigning) signingConfig = signingConfigs.getByName("release")
         }
     }
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -50,7 +55,7 @@ android {
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 
 dependencies {
-    implementation("io.github.webrtc-sdk:android:125.6422.07")
+    implementation("io.github.webrtc-sdk:android") { version { strictly(webRtcVersion) } }
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.compose.material3:material3:1.3.2")

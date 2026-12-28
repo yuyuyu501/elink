@@ -18,6 +18,24 @@ from frontend.desktop import updates
 
 
 class UpdateTests(unittest.TestCase):
+    def seed_user_data(self, data):
+        config = data / "config"
+        config.mkdir(parents=True)
+        files = {
+            config / "desktop.json": b'{"ui":{"device_name":"preserved"}}',
+            config / "device_id.txt": b"aaaaaaaaaaaaaaaa\n",
+            config / "share_allowlist.json": b'{"bbbbbbbbbbbbbbbb":"view"}',
+        }
+        for path, contents in files.items():
+            path.write_bytes(contents)
+        return files
+
+    def assert_user_data_preserved(self, target, data, files):
+        root = (target / "data-root.txt").read_text(encoding="utf-8-sig")
+        self.assertEqual(Path(root), data.resolve())
+        for path, contents in files.items():
+            self.assertEqual(path.read_bytes(), contents)
+
     def release(self, version="9.0.0", **flags):
         tag = "v" + version
         return dict(
@@ -187,6 +205,7 @@ class Stub {
             return 0;
         }
         string ready = Environment.GetEnvironmentVariable("ELINK_UPDATE_READY");
+        File.WriteAllText(Path.Combine(dir, "data-root.txt"), Environment.GetEnvironmentVariable("ELINK_DATA_DIR"));
         File.AppendAllText(Path.Combine(dir, "starts"), ready == null ? "old" : "new");
         if (ready != null) File.WriteAllText(ready, "9.0.0");
         Thread.Sleep(800); return 0;
@@ -211,7 +230,7 @@ class Stub {
                     shutil.copy2(exe, target / "Elink.exe")
                     workspace = data / "updates/.Elink-update-test"
                     workspace.mkdir(parents=True)
-                    (data / "config").write_text("preserved")
+                    files = self.seed_user_data(data)
                     shutil.copy2(exe, workspace / "setup.exe")
                     if fail:
                         (workspace / "fail").touch()
@@ -239,7 +258,7 @@ class Stub {
                         )
                     time.sleep(1.2)
                     self.assertEqual((target / "starts").read_text(), "old" if fail else "new")
-                    self.assertEqual((data / "config").read_text(), "preserved")
+                    self.assert_user_data_preserved(target, data, files)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows update helper")
     def test_helper_replaces_and_rolls_back_isolated_application(self):
@@ -253,6 +272,8 @@ class Stub {
                 "using System; using System.IO; using System.Threading; "
                 "class Stub { static void Main() { "
                 "string dir = AppDomain.CurrentDomain.BaseDirectory; "
+                'File.WriteAllText(Path.Combine(dir, "data-root.txt"), '
+                'Environment.GetEnvironmentVariable("ELINK_DATA_DIR")); '
                 'string pid = Path.Combine(dir, "pid.txt"); '
                 'File.WriteAllText(pid + ".tmp", '
                 "System.Diagnostics.Process.GetCurrentProcess().Id.ToString()); "
@@ -272,6 +293,8 @@ class Stub {
             for fail in (False, True):
                 with self.subTest(fail=fail):
                     case = root / str(fail)
+                    data = case / "data"
+                    files = self.seed_user_data(data)
                     target = case / "Elink"
                     target.mkdir(parents=True)
                     shutil.copy2(executable, target / "Elink.exe")
@@ -289,7 +312,7 @@ class Stub {
                     )
                     try:
                         with patch.object(updates.os, "getpid", return_value=parent.pid):
-                            helper = updates.launch_helper(workspace, target, case / "data")
+                            helper = updates.launch_helper(workspace, target, data)
                         (workspace / "armed").touch()
                         parent.stdin.close()
                         parent.wait(timeout=5)
@@ -303,6 +326,7 @@ class Stub {
                             time.sleep(0.05)
                         self.assertTrue((target / "pid.txt").exists())
                         self.assertEqual((target / "original").exists(), fail)
+                        self.assert_user_data_preserved(target, data, files)
                         if not fail:
                             self.assertTrue((workspace / "app-ready").is_file())
                     finally:

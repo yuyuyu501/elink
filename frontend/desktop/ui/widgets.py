@@ -12,6 +12,7 @@ import html
 from PySide6.QtCore import (
     Property,
     QEasingCurve,
+    QEvent,
     QPointF,
     QPropertyAnimation,
     QRectF,
@@ -793,6 +794,7 @@ class NoticeBar(QFrame):
     """可关闭 / 可复制的错误或警告条（参考 E:\\elink 的顶部提示条）。"""
 
     dismissed = Signal()
+    presented = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -800,10 +802,17 @@ class NoticeBar(QFrame):
         self.setProperty("tone", "warn")
         self.setVisible(False)
         self._message = ""
+        self._level = ""
+        self._source = ""
+        self._pending: list[tuple[str, str, str]] = []
+        self._active: dict[str, str] = {}
+        self._top = 12
+        self.setAttribute(Qt.WidgetAttribute.WA_NoMousePropagation)
         row = QHBoxLayout(self)
         row.setContentsMargins(12, 7, 8, 7)
         row.setSpacing(8)
-        self.text = label("", "noticeText")
+        self.text = label("", "noticeText", wrap=True)
+        self.text.setTextFormat(Qt.TextFormat.PlainText)
         self.text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.text.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(self.text, 1)
@@ -822,19 +831,84 @@ class NoticeBar(QFrame):
         self.close_button.clicked.connect(self.dismiss)
         row.addWidget(self.close_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-    def show_message(self, message: str, level: str = "warn") -> None:
-        self._message = message
+        for widget in (self.text, self.copy_button, self.close_button):
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        if parent is not None:
+            parent.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if watched is self.parentWidget() and event.type() in (
+            QEvent.Type.Resize,
+            QEvent.Type.Show,
+            QEvent.Type.FontChange,
+        ):
+            self.place()
+        return super().eventFilter(watched, event)
+
+    def place(self, top: int | None = None) -> None:
+        if top is not None:
+            self._top = top
+        parent = self.parentWidget()
+        if parent is None or self.isHidden():
+            return
+        width = min(680, max(0, parent.width() - 32))
+        height = max(48, self.layout().heightForWidth(width))
+        height = min(height, max(48, parent.height() // 3))
+        self.setGeometry((parent.width() - width) // 2, self._top, width, height)
+        self.raise_()
+
+    def resolve(self, source: str) -> None:
+        self._active.pop(source, None)
+        self._pending = [item for item in self._pending if item[2] != source]
+        if source and source == self._source:
+            self.dismiss()
+
+    def show_message(self, message: str, level: str = "warn", *, source: str = "") -> None:
+        if source:
+            if self._active.get(source) == message:
+                return
+            self.resolve(source)
+            self._active[source] = message
+        item = (message, level, source)
+        if not self.isHidden() and self._level in {"warn", "error"}:
+            if (
+                level != "info"
+                and item != (self._message, self._level, self._source)
+                and item not in self._pending
+            ):
+                self._pending.append(item)
+            return
+        self._present(*item)
+
+    def _present(self, message: str, level: str, source: str) -> None:
+        self._message, self._level, self._source = message, level, source
         prefix = {"error": "错误", "warn": "警告"}.get(level, "")
         self.text.setText(f"{prefix}：{message}" if prefix else message)
         self.text.setToolTip(message)
         self.setProperty("tone", {"error": "error", "warn": "warn"}.get(level, "info"))
-        self.style().unpolish(self)
-        self.style().polish(self)
-        self.setVisible(True)
+        for widget in (self, self.text):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+        self.show()
+        self.place()
+        self.presented.emit()
 
     def dismiss(self) -> None:
-        self.setVisible(False)
+        self._source = ""
+        self.hide()
         self.dismissed.emit()
+        if self._pending:
+            self._present(*self._pending.pop(0))
+
+    def transfer_to(self, target: NoticeBar) -> None:
+        if not self.isHidden() and self._level in {"warn", "error"}:
+            for message, level, source in [
+                (self._message, self._level, self._source),
+                *self._pending,
+            ]:
+                target.show_message(message, level, source=source)
+            self._pending.clear()
+            self.hide()
 
     def _copy(self) -> None:
         clipboard = QApplication.clipboard()

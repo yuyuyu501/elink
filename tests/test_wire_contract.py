@@ -75,6 +75,65 @@ class WireTests(unittest.TestCase):
         self.assertNotEqual(cases["wrong_session"]["session"], cases["request"]["session"])
         self.assertLess(cases["stale"]["revision"], cases["select"]["revision"])
 
+    def test_mobile_video_envelope_is_optional_typed_and_codec_specific(self):
+        from frontend.desktop.connection import mobile_picture_settings
+
+        for key in (
+            "video_request",
+            "video_capabilities",
+            "video_ready",
+            "av1_ready",
+            "hevc_ready",
+            "video_change",
+        ):
+            for bad in (1, None, "true"):
+                with self.assertRaises(ValueError):
+                    list(
+                        wire.session_messages(
+                            bytearray(),
+                            wire.encode_session(**dict(CASES["mobile"][key], mobile_video_v1=bad)),
+                        )
+                    )
+        for codec in ("hevc", "av1"):
+            high = CASES["mobile"]["over_limit"]["picture"]
+            self.assertEqual(mobile_picture_settings(high, 0, codec=codec), high)
+            for level in (False, 31, 52):
+                with self.assertRaises(ValueError):
+                    mobile_picture_settings(high, level, codec=codec)
+            for bad in (
+                dict(width=3842),
+                dict(height=2162),
+                dict(fps=30.0),
+                dict(bitrate_kbps=50001),
+            ):
+                with self.assertRaises(ValueError):
+                    mobile_picture_settings(dict(high, **bad), 0, codec=codec)
+
+    def test_mobile_envelope_uses_shared_units_and_combined_limits(self):
+        from frontend.desktop.connection import mobile_picture_settings
+
+        cases = CASES["mobile"]
+        high = cases["high_change"]["picture"]
+        self.assertEqual(mobile_picture_settings(high, 52), cases["high_applied"]["picture"])
+        for level, picture in (
+            (31, high),
+            (51, high),
+            (52, cases["over_limit"]["picture"]),
+            (52, dict(high, bitrate_kbps=50001)),
+            (52, dict(high, fps=True)),
+            (52, dict(high, width=3839)),
+            (52, dict(high, height="2160")),
+            (40, dict(cases["picture_change"]["picture"], bitrate_kbps=21000)),
+            (53, high),
+            (True, high),
+        ):
+            with self.subTest(level=level, picture=picture), self.assertRaises(ValueError):
+                mobile_picture_settings(picture, level)
+        self.assertEqual(mobile_picture_settings(cases["picture_change"]["picture"])["fps"], 24)
+        self.assertEqual(
+            mobile_picture_settings(dict(high, width=1920, height=1080, fps=120), 51)["fps"], 120
+        )
+
     def test_stream(self):
         msgs = CASES["session"]
         valid = [m for key, m in msgs.items() if key != "invalid"]

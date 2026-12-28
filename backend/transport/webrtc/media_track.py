@@ -429,7 +429,12 @@ class SelectedEncoder(H264Encoder):
         payloads = []
         for packet in packets:
             if packet.codec is not CodecId.H264:
-                payloads.extend(packetize_video(packet.codec.value, packet.data))
+                fragments = list(packetize_video(packet.codec.value, packet.data))
+                if self.adapter.config.mobile_video and (
+                    not fragments or any(len(p) > 1200 for p in fragments)
+                ):
+                    raise RuntimeError("移动视频分片为空或超长")
+                payloads.extend(fragments)
                 continue
             nals = list(self._split_bitstream(packet.data))
             types = {nal[0] & 31 for nal in nals if nal}
@@ -890,10 +895,22 @@ class LoopbackTrack(MediaStreamTrack):
         self.loop = asyncio.get_running_loop()
         self.queue = LatestQueue(maxsize=3)
         self.closed = threading.Event()
+        self.frames = 0
+        self.last_frame = self.last_signal = 0.0
+        self.failed = False
         self._worker = threading.Thread(
             target=self._read, args=(notify,), name="rtc-loopback", daemon=True
         )
         self._worker.start()
+
+    def capture_state(self, now: float) -> str:
+        if self.failed:
+            return "failed"
+        if not self.frames:
+            return "waiting"
+        if now - self.last_frame > 3:
+            return "stalled"
+        return "active" if self.last_signal and now - self.last_signal < 2 else "silent"
 
     def _read(self, notify):
         from fractions import Fraction
@@ -905,6 +922,10 @@ class LoopbackTrack(MediaStreamTrack):
             capture.open()
             while not self.closed.is_set():
                 frame = capture.read()
+                self.last_frame = time.monotonic()
+                if frame.data.count(0) != len(frame.data):
+                    self.last_signal = self.last_frame
+                self.frames += 1
                 image = av.AudioFrame(format="s16", layout="stereo", samples=frame.samples)
                 image.planes[0].update(frame.data)
                 image.sample_rate = frame.sample_rate
@@ -912,6 +933,9 @@ class LoopbackTrack(MediaStreamTrack):
                 asyncio.run_coroutine_threadsafe(self.queue.put(image), self.loop).result(timeout=2)
         except Exception as exc:
             if not self.closed.is_set():
+                self.failed = True
+                # A failed capture must wake the pending audio sender without stopping video.
+                self.loop.call_soon_threadsafe(self.queue.put_latest, None)
                 notify(exc)
         finally:
             capture.close()

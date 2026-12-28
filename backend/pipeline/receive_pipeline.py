@@ -77,29 +77,35 @@ class ReceivePipeline:
         self.renderer = renderer
         self.encode_config = encode_config or VideoEncodeConfig()
         self.bus = bus
+        self.abort_source = None
+        self.audio_sink = None
+        self._stop_lock = threading.Lock()
+        self._running = False
+        self._has_run = False
+        self._reset_run()
+
+    def _reset_run(self) -> None:
         self.stats = ReceivePipelineStats()
         self.stream: StreamInfo | None = None
         self.process_diagnostics: dict = {}
-        self.abort_source = None
         self._stop = threading.Event()
         self._received = threading.Event()
         self._packets = queue.Queue(maxsize=4)
         self._receive_error = None
         self._receiver = None
         self._decoder = None
-        self.audio_sink = None
-        self._stop_lock = threading.Lock()
         self._abort_thread = None
 
     def stop(self):
-        self._stop.set()
         with self._stop_lock:
+            self._stop.set()
+            decoder = self._decoder
             if self.abort_source is not None and self._abort_thread is None:
-                self._abort_thread = threading.Thread(
+                worker = threading.Thread(
                     target=self.abort_source, name="receive-stop", daemon=True
                 )
-                self._abort_thread.start()
-        decoder = self._decoder
+                worker.start()
+                self._abort_thread = worker
         if decoder is not None and hasattr(decoder, "abort"):
             decoder.abort()
 
@@ -109,7 +115,7 @@ class ReceivePipeline:
         try:
             while not self._stop.is_set():
                 packet = self.demuxer.read()
-                if packet is None:
+                if packet is None or self._stop.is_set():
                     break
                 if packet.media_type.value == "audio":
                     if self.audio_sink is not None:
@@ -154,15 +160,19 @@ class ReceivePipeline:
 
     def _packet_stream(self):
         if not self.encode_config.realtime:
-            while (packet := self.demuxer.read()) is not None:
+            while not self._stop.is_set():
+                packet = self.demuxer.read()
+                if packet is None or self._stop.is_set():
+                    break
                 if packet.media_type.value == "audio":
                     if self.audio_sink is not None:
                         self.audio_sink(packet)
                     continue
                 yield packet, False
             return
-        self._receiver = threading.Thread(target=self._receive, name="video-receive", daemon=True)
-        self._receiver.start()
+        receiver = threading.Thread(target=self._receive, name="video-receive", daemon=True)
+        receiver.start()
+        self._receiver = receiver
         samples = self.stats.extra.setdefault("decode_queue_ms", deque(maxlen=4096))
         while not self._stop.is_set():
             if self._receive_error is not None:
@@ -170,7 +180,7 @@ class ReceivePipeline:
             try:
                 packet, entered, reset = self._packets.get(timeout=0.05)
             except queue.Empty:
-                if self._received.is_set():
+                if self._received.is_set() and self._packets.empty():
                     break
                 continue
             samples.append((time.perf_counter() - entered) * 1000)
@@ -179,11 +189,30 @@ class ReceivePipeline:
             raise self._receive_error
 
     def run(self) -> ReceivePipelineStats:
+        with self._stop_lock:
+            # 首次启动可能已被取消，取消线程只阻止下一轮重开。
+            if self._has_run:
+                if self._running or any(
+                    worker is not None and worker.is_alive()
+                    for worker in (self._receiver, self._abort_thread)
+                ):
+                    raise RuntimeError("上一轮视频接收尚未结束")
+                self._reset_run()
+            self._has_run = True
+            if self._stop.is_set():
+                return self.stats
+            self._running = True
+        try:
+            return self._run()
+        finally:
+            with self._stop_lock:
+                self._running = False
+
+    def _run(self) -> ReceivePipelineStats:
         started_at = time.perf_counter()
         self._publish(PipelineStarted(stage="receive"))
 
         decoder: BaseDecoder | None = None
-        self.process_diagnostics = {}
         pending: list[Packet] = []
 
         try:
@@ -193,6 +222,8 @@ class ReceivePipeline:
                 self.stats.extra["display_prepare_ms"] = self.renderer.prepare_ms
 
             for packet, reset in self._packet_stream():
+                if self._stop.is_set():
+                    break
                 if not self.encode_config.realtime:
                     self.stats.packets_read += 1
                     self.stats.bytes_read += len(packet.data)
@@ -233,6 +264,8 @@ class ReceivePipeline:
 
                 self._decode(decoder, packet)
 
+            if self._stop.is_set():
+                return self.stats
             if decoder is None:
                 if pending:
                     codec = self.demuxer.streams[0].codec.value if self.demuxer.streams else "?"
@@ -242,9 +275,8 @@ class ReceivePipeline:
                 logger.warning("流中没有任何可解码的包")
                 return self.stats
 
-            if not self._stop.is_set():
-                for frame in decoder.flush():
-                    self._render(frame)
+            for frame in decoder.flush():
+                self._render(frame)
         except Exception as exc:
             if decoder is not None and hasattr(decoder, "diagnostics"):
                 exc.process_diagnostics = decoder.diagnostics()
@@ -300,12 +332,14 @@ class ReceivePipeline:
             decoder.native_output = getattr(self.renderer, "native_frames", False)
         self.stats.extra["decoder"] = decoder.name
         if self.encode_config.realtime and hasattr(decoder, "output_callback"):
-            decoder.output_callback = self._render
-            if hasattr(decoder, "output_wait_ms"):
-                self.stats.extra["decode_output_ms"] = decoder.output_wait_ms
-            if hasattr(decoder, "decode_ms"):
-                self.stats.extra["decode_call_ms"] = decoder.decode_ms
-                self.stats.extra["pixel_convert_ms"] = decoder.convert_ms
+            # 异步解码器的迟到帧只能看到它所属轮次的停止事件。
+            stopped = self._stop
+
+            def render(frame: Frame) -> None:
+                if not stopped.is_set():
+                    self._render(frame)
+
+            decoder.output_callback = render
         try:
             decoder.open()
         except Exception as exc:
@@ -313,6 +347,12 @@ class ReceivePipeline:
                 exc.process_diagnostics = decoder.diagnostics()
             decoder.close()
             raise
+        if self.encode_config.realtime:
+            if hasattr(decoder, "output_wait_ms"):
+                self.stats.extra["decode_output_ms"] = decoder.output_wait_ms
+            if hasattr(decoder, "decode_ms"):
+                self.stats.extra["decode_call_ms"] = decoder.decode_ms
+                self.stats.extra["pixel_convert_ms"] = decoder.convert_ms
         from backend.media.video.codec.base import SwitchableDecoder
 
         return SwitchableDecoder(decoder) if self.encode_config.realtime else decoder

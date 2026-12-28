@@ -67,7 +67,7 @@ private fun PeerStatus(peer: Peer) {
 @Composable
 internal fun DevicesScreen(
     peers: List<Peer>, scroll: LazyListState, selectedId: String?, pending: Peer?,
-    status: String, discoveryError: String, onSelect: (String?) -> Unit, onRefresh: () -> Unit,
+    status: String, onSelect: (String?) -> Unit, onRefresh: () -> Unit,
     onVerify: (Peer) -> Unit, onCancel: () -> Unit, onOpen: (Peer, Boolean) -> Unit
 ) {
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
@@ -81,7 +81,6 @@ internal fun DevicesScreen(
                 IconButton(onRefresh, enabled = pending == null) { Icon(Icons.Default.Refresh, "刷新设备") }
             }
         }
-        if (discoveryError.isNotBlank()) Text(discoveryError, color = MaterialTheme.colorScheme.error)
         if (status.isNotBlank()) Text(status, Modifier.padding(bottom = 12.dp),
             style = MaterialTheme.typography.bodyMedium, maxLines = 3, overflow = TextOverflow.Ellipsis)
         if (pending != null) {
@@ -99,7 +98,7 @@ internal fun DevicesScreen(
             return@Column
         }
         GroupTitle("电脑 · ${peers.size}")
-        if (peers.isEmpty() && discoveryError.isBlank()) {
+        if (peers.isEmpty()) {
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(top = 64.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer,

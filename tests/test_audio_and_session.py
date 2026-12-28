@@ -339,6 +339,64 @@ def test_playback_volume_scales_samples_and_zero_is_silent():
         playback._callback(output, len(output), None, None)
         assert np.all(output == volume)
         assert np.all(samples == 1)
+    assert playback.rendered_samples == len(samples) * 3
+    playback._callback(output, len(output), None, None)
+    assert playback.rendered_samples == len(samples) * 3
+
+
+def test_loopback_failure_wakes_sender_without_waiting_for_video_shutdown():
+    import asyncio
+    from unittest.mock import patch
+
+    from aiortc.mediastreams import MediaStreamError
+
+    from backend.transport.webrtc.media_track import LoopbackTrack
+
+    async def run():
+        errors = []
+        with patch("backend.media.audio.capture.windows.wasapi_capture.WasapiCapture") as capture:
+            capture.return_value.open.side_effect = OSError("no output")
+            track = LoopbackTrack(errors.append)
+            try:
+                await asyncio.wait_for(track.recv(), 2)
+                raise AssertionError("expected the failed audio track to end")
+            except MediaStreamError:
+                assert track.capture_state(time.monotonic()) == "failed"
+            finally:
+                await track.close()
+            assert not track._worker.is_alive()
+            capture.return_value.close.assert_called_once()
+            assert len(errors) == 1
+        track.failed = False
+        assert track.capture_state(10) == "waiting"
+        track.frames, track.last_frame = 1, 10
+        assert track.capture_state(10) == "silent"
+        track.last_signal = 10
+        assert track.capture_state(11) == "active"
+        assert track.capture_state(14) == "stalled"
+
+    asyncio.run(run())
+
+
+def test_audio_playback_failure_closes_output_without_failing_video():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock, patch
+
+    from backend.transport.webrtc.peer_connection import RtcSession
+
+    service = SimpleNamespace(stats=SimpleNamespace(extra={}), log=Mock(), _stop=threading.Event())
+    session = SimpleNamespace(service=service, settings=SimpleNamespace(volume=60), fail=Mock())
+    with (
+        patch("backend.platform.detect", return_value=SimpleNamespace(is_windows=True)),
+        patch("backend.media.audio.playback.windows.wasapi_playback.WasapiPlayback") as playback,
+    ):
+        playback.return_value.open.side_effect = OSError("no device")
+        asyncio.run(RtcSession._consume(session, SimpleNamespace(kind="audio")))
+        assert service.stats.extra["audio_playback"] == "failed"
+        assert service._audio_output is None
+        playback.return_value.close.assert_called_once()
+        session.fail.assert_not_called()
 
 
 def main() -> int:

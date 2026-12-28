@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -25,6 +26,7 @@ from backend.media.frame import Frame, PixelFormat
 from backend.media.stream import CodecId, MediaType, StreamInfo
 from backend.media.timebase import Timebase
 from backend.media.video.codec.base import BaseEncoder
+from backend.media.video.filter.framerate import FrameRateAdapter
 from backend.media.video.filter.pixel_format import BaseVideoFilter
 
 logger = get_logger(__name__)
@@ -78,13 +80,18 @@ class VideoPipeline:
         self.queue_size = 1 if self.encode_config.realtime else max(1, queue_size)
         self.filters = filters or []
         self.bus = bus
+        self._timebase = Timebase.mpegts()
+        self._state_lock = threading.Lock()
+        self._running = False
+        self._has_run = False
+        self._reset_run()
 
+    def _reset_run(self) -> None:
         self.stats = VideoPipelineStats()
         self.stream: StreamInfo | None = None
         self._queue: "queue.Queue[object]" = queue.Queue(maxsize=self.queue_size)
         self._stop_event = threading.Event()
         self._capture_thread: threading.Thread | None = None
-        self._timebase = Timebase.mpegts()
         self._capture_error: Exception | None = None
         self.process_diagnostics: dict = {}
         self._updates = queue.Queue(maxsize=1)
@@ -94,36 +101,51 @@ class VideoPipeline:
         from concurrent.futures import Future
 
         future = Future()
-        self._updates.put_nowait((picture, future))
+        with self._state_lock:
+            if self._stop_event.is_set():
+                future.cancel()
+            else:
+                self._updates.put_nowait((picture.copy(), future))
         return future
 
     # ---- 主入口 ----
     def run(self, duration_s: float | None = None, max_frames: int = 0) -> VideoPipelineStats:
+        with self._state_lock:
+            if self._running or (self._capture_thread and self._capture_thread.is_alive()):
+                raise RuntimeError("上一轮视频采集尚未结束")
+            # 首次启动前收到的 stop 仍然有效；只有重开才替换上一轮的事件。
+            if self._has_run:
+                self._reset_run()
+            self._has_run = True
+            if self._stop_event.is_set():
+                return self.stats
+            self._running = True
+        try:
+            return self._run(duration_s, max_frames)
+        finally:
+            with self._state_lock:
+                self._running = False
+
+    def _run(self, duration_s: float | None, max_frames: int) -> VideoPipelineStats:
         started_at = time.perf_counter()
         self._publish(PipelineStarted(stage="video"))
-
-        self.capture.open()
-        self._capture_error = None
-        self._stop_event.clear()
-        self._capture_thread = threading.Thread(
-            target=self._capture_loop,
-            args=(duration_s, max_frames),
-            name="video-capture",
-            daemon=True,
-        )
-        self._capture_thread.start()
-
         encoder: BaseEncoder | None = None
-        self.process_diagnostics = {}
         try:
-            first = self._queue.get()
-            if first is _STOP:
+            self.capture.open()
+            self._capture_thread = threading.Thread(
+                target=self._capture_loop,
+                args=(duration_s, max_frames),
+                name="video-capture",
+                daemon=True,
+            )
+            self._capture_thread.start()
+            frame = self._next_frame()
+            if frame is None:
                 if self._capture_error is not None:
                     raise self._capture_error
                 logger.warning("采集未产生任何帧")
                 return self.stats
 
-            frame = self._apply_filters(first)
             self.stream = self._build_stream_info(frame)
             encoder = self.encoder_factory(self.stream, self.encode_config)
             encoder.open()
@@ -132,11 +154,8 @@ class VideoPipeline:
             self.muxer.open([self.stream])
 
             self._encode(encoder, frame)
-            while True:
-                item = self._queue.get()
-                if item is _STOP:
-                    break
-                self._encode(encoder, self._apply_filters(item))
+            while (frame := self._next_frame()) is not None:
+                self._encode(encoder, frame)
 
             if self._capture_error is not None:
                 raise self._capture_error
@@ -151,7 +170,7 @@ class VideoPipeline:
         finally:
             if encoder is not None and hasattr(encoder, "diagnostics"):
                 self.process_diagnostics = encoder.diagnostics()
-            self._stop_event.set()
+            self.stop()
             if self._capture_thread is not None and self._capture_thread.is_alive():
                 self._capture_thread.join(timeout=5)
             if encoder is not None:
@@ -168,18 +187,27 @@ class VideoPipeline:
         return self.stats
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._state_lock:
+            self._stop_event.set()
+            try:
+                _, pending = self._updates.get_nowait()
+            except queue.Empty:
+                return
+        # Future 回调可能访问管线，不在状态锁内执行。
+        pending.cancel()
 
     # ---- 内部 ----
     def _capture_loop(self, duration_s: float | None, max_frames: int) -> None:
-        fps = max(1e-6, float(getattr(self.capture.config, "fps", 30.0)))
-        interval = 1.0 / fps
-        deadline = time.perf_counter() + duration_s if duration_s else None
-        next_deadline = time.perf_counter()
-        elapsed = 0.0
-        from backend.qos.pacing import wait_until
-
         try:
+            from backend.qos.pacing import wait_until
+
+            fps = float(getattr(self.capture.config, "fps", 30.0))
+            if not math.isfinite(fps) or fps <= 0:
+                raise ValueError("采集帧率必须是有限正数")
+            interval = 1.0 / fps
+            deadline = time.perf_counter() + duration_s if duration_s else None
+            next_deadline = time.perf_counter()
+            elapsed = 0.0
             while not self._stop_event.is_set():
                 try:
                     picture, future = self._updates.get_nowait()
@@ -217,7 +245,12 @@ class VideoPipeline:
                 # 把线程调度抖动写进 PTS 会让下游（封装/播放器）看到长短不一的
                 # 帧间隔，进而触发重复 DTS 之类的重排问题。
                 grid_pts = self._timebase.ticks(elapsed)
-                frame = frame.with_data(frame.data, pts=grid_pts)
+                duration = frame.duration
+                if duration is not None and frame.timebase != self._timebase:
+                    duration = frame.timebase.rescale(duration, self._timebase)
+                frame = frame.with_data(
+                    frame.data, pts=grid_pts, timebase=self._timebase, duration=duration
+                )
                 if hasattr(self.capture, "cursor_applied_mode"):
                     self.capture.cursor_state = {
                         "mode": self.capture.cursor_applied_mode,
@@ -243,7 +276,7 @@ class VideoPipeline:
 
     def _offer(self, item: object) -> None:
         """入队；满队列时丢最旧的帧（保持时间戳单调递增）。"""
-        if not self.encode_config.realtime and item is _STOP:
+        if item is _STOP:
             while not self._stop_event.is_set():
                 try:
                     self._queue.put(item, timeout=0.1)
@@ -277,25 +310,36 @@ class VideoPipeline:
             self.stats.packets_written += 1
             self.stats.keyframes += int(packet.keyframe)
 
-    def _apply_filters(self, frame: Frame) -> Frame:
-        if isinstance(frame, tuple):
-            frame, entered = frame
+    def _next_frame(self) -> Frame | None:
+        while (item := self._queue.get()) is not _STOP:
+            frame, entered = item
             samples = self.stats.extra.setdefault("queue_ms", [])
             samples.append((time.perf_counter() - entered) * 1000)
             if len(samples) > 4096:
                 del samples[0]
-        for video_filter in self.filters:
-            frame = video_filter.process(frame)
-        return frame
+            for video_filter in self.filters:
+                if isinstance(video_filter, FrameRateAdapter):
+                    frame = video_filter.select(frame)
+                    if frame is None:
+                        self.stats.frames_dropped += 1
+                        self._publish(FrameDropped(reason="framerate"))
+                        break
+                else:
+                    frame = video_filter.process(frame)
+            else:
+                return frame
+        return None
 
     def _build_stream_info(self, frame: Frame) -> StreamInfo:
         fps = float(getattr(self.capture.config, "fps", 30.0))
-        timebase = Timebase.mpegts()
+        for video_filter in self.filters:
+            if isinstance(video_filter, FrameRateAdapter):
+                fps = min(fps, video_filter.target_fps)
         return StreamInfo(
             stream_id=0,
             media_type=MediaType.VIDEO,
             codec=self.codec,
-            timebase=timebase,
+            timebase=self._timebase,
             width=frame.width,
             height=frame.height,
             framerate=fps,

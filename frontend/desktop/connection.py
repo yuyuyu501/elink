@@ -9,9 +9,10 @@ from dataclasses import dataclass, replace
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QTcpServer, QTcpSocket
 
-from backend.config.schema import WINDOWS_CAPTURE_BACKENDS
+from backend.config.schema import MOBILE_AVC_LIMITS, WINDOWS_CAPTURE_BACKENDS
 from backend.media.video.codec.probe import (
     CODEC_DEVICE_KEYS,
+    MOBILE_DECODERS,
     checked_capabilities,
     codec_options,
     compatible_choices,
@@ -23,6 +24,39 @@ from .error_report import remote_details, remote_message, save_error
 from .service import HostSettings, SessionService, ViewerSettings
 from .settings import PICTURE_KEYS, picture_settings, saved_picture, stream_fields
 from .wire import SESSION_PROTOCOL, encode_session, session_messages, valid_id
+
+
+def mobile_picture_settings(raw: dict, level: int = 31, *, codec: str = "h264") -> dict:
+    """Apply the same negotiated envelope to selection and in-session changes."""
+    if codec == "h264" and (type(level) is not int or level not in MOBILE_AVC_LIMITS):
+        raise ValueError("移动端 H.264 级别无效")
+    if not isinstance(raw, dict) or any(type(raw.get(k)) is not int for k in PICTURE_KEYS):
+        raise ValueError("移动会话画面参数无效")
+    p = picture_settings(raw)
+    w, h, fps = p["width"], p["height"], p["fps"]
+    if codec != "h264":
+        if (
+            codec not in ("hevc", "av1")
+            or type(level) is not int
+            or level != 0
+            or w > 3840
+            or h > 2160
+        ):
+            raise ValueError("移动视频格式或尺寸无效")
+        return p
+    blocks = ((w + 15) // 16) * ((h + 15) // 16)
+    max_blocks, per_second, rate = MOBILE_AVC_LIMITS[level]
+    if (
+        w > 3840
+        or h > 2160
+        or blocks > max_blocks
+        or blocks * fps > per_second
+        or p["bitrate_kbps"] > rate
+        or (level == 31 and (w > 1280 or h > 720 or fps > 30))
+    ):
+        raise ValueError("超出移动会话画面范围")
+    return p
+
 
 PROTOCOL = SESSION_PROTOCOL
 SESSION_PORT = 49321
@@ -78,6 +112,13 @@ class DesktopConnection(QObject):
         self._control = True
         self._mobile = False
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._mobile_video = False
+        self._mobile_formats = ()
+        self._mobile_prior = None
+        self._mobile_region = None
+        self._mobile_stopping = False
+        self._mobile_levels: tuple[int, ...] = ()
+        self._mobile_level = 31
         self._picture_seq = 0
         self._mobile_answered = False
         self._visitor = ""
@@ -177,7 +218,7 @@ class DesktopConnection(QObject):
         self.capture_policy = self._desired_capture = self._starting_capture = "auto"
         self.capture_actual = ""
         self.capture_error = ""
-        self._legacy_hevc = False
+        self._decoder_alias = self._prior_decoder_alias = None
 
     def _capture_status(self):
         if not self.capture_choices or self.role != "host":
@@ -217,9 +258,28 @@ class DesktopConnection(QObject):
             return
         if self.role == "host" and self.phase == "negotiating" and not self._offer_sent:
             self._offer_sent = True
+            if self._mobile_video:
+                encoders = checked_capabilities(local)["encoders"]
+                self._mobile_formats = tuple(
+                    codec
+                    for codec in ("h264", "hevc", "av1")
+                    if any(
+                        v["codec"] == codec and not k.endswith(("_mediacodec", "_vaapi"))
+                        for k, v in encoders.items()
+                    )
+                )
+                if not self._mobile_formats:
+                    self._fail("电脑没有可用的移动视频编码器")
+                    return
             self._send(
                 "capabilities",
                 capabilities=local,
+                **(
+                    {"mobile_video_v1": True, "mobile_formats": self._mobile_formats}
+                    if self._mobile_video
+                    else {}
+                ),
+                **({"mobile_avc_levels": list(self._mobile_levels)} if self._mobile_levels else {}),
                 **({"capture_backends": self.capture_choices} if self.capture_choices else {}),
                 live_settings=not self._mobile and hasattr(self.service, "update_live"),
             )
@@ -321,6 +381,17 @@ class DesktopConnection(QObject):
         self._begin_choices()
         return True
 
+    def _restore_mobile_selection(self) -> None:
+        (
+            self._picture,
+            self._selection,
+            self._preferences,
+            self._peer_caps,
+            self._mobile_level,
+            self._starting_capture,
+        ) = self._mobile_prior
+        self._mobile_prior = None
+
     def _codec_validated(self, revision, reason):
         if revision != self._revision or self.phase != "validating":
             return
@@ -340,6 +411,9 @@ class DesktopConnection(QObject):
                 self._try_choice()
             else:
                 self.phase = "active" if self.service.running else "negotiating"
+                if self._mobile_video and self._mobile_prior and self.service.running:
+                    self._restore_mobile_selection()
+                    self._confirm_mobile_video(0)
                 self._send(
                     "candidate_failed",
                     message=f"编码器验证失败：{reason}",
@@ -362,6 +436,9 @@ class DesktopConnection(QObject):
             )
         elif self.service.running:
             self.phase = "updating"
+            if self._mobile_video:
+                self._mobile_stopping = True
+                self.service.set_host_control(False)
             self._request_media_stop()
         else:
             self._start_host()
@@ -373,6 +450,7 @@ class DesktopConnection(QObject):
             return
         self._picture, self._previous = self._previous, None
         self._selection, self._prior_selection = self._prior_selection, None
+        self._decoder_alias, self._prior_decoder_alias = self._prior_decoder_alias, None
         self._rollback = True
         self._send("rollback", message="编解码设置失败，恢复此前参数")
         self.phase = "updating"
@@ -408,6 +486,13 @@ class DesktopConnection(QObject):
     def _attach(self, sock: QTcpSocket, role: str) -> None:
         self._mobile = False
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._mobile_video = False
+        self._mobile_formats = ()
+        self._mobile_prior = None
+        self._mobile_region = None
+        self._mobile_stopping = False
+        self._mobile_levels = ()
+        self._mobile_level = 31
         self._picture_seq = 0
         self._mobile_answered = False
         self._visitor = ""
@@ -744,6 +829,35 @@ class DesktopConnection(QObject):
                 ):
                     self._apply_mobile_picture(message)
                 return
+            if self._mobile_video and kind in {"stopped", "media_failed", "restore"}:
+                revision = message.get("revision")
+                if type(revision) is not int:
+                    return
+                if kind == "restore":
+                    if (
+                        self.phase == "negotiating"
+                        and self._mobile_prior is not None
+                        and not self._rollback
+                        and revision == self._revision + 1
+                        and not self.service.running
+                        and self._pending_action is None
+                    ):
+                        self._restore_mobile_selection()
+                        self._revision = revision
+                        self._rollback = True
+                        self._send("rollback", message="正在恢复此前画面")
+                        self._start_host()
+                    return
+                if revision != self._revision:
+                    return
+                if kind == "stopped":
+                    if self.phase == "updating" and self._mobile_stopping:
+                        self._mobile_stopping = False
+                        self._stop_then(self._start_host)
+                    return
+                if self.phase == "preparing":
+                    self._failed_media("手机未能呈现所选视频格式")
+                return
             if kind not in {
                 "select",
                 "rtc",
@@ -760,7 +874,23 @@ class DesktopConnection(QObject):
                 type(message.get("revision")) is not int or message["revision"] != self._revision
             ):
                 return
-            if kind == "select" and self.phase != "negotiating":
+            if (
+                kind == "select"
+                and self.phase != "negotiating"
+                and not (self._mobile_video and self.phase == "active")
+            ):
+                return
+            if self._mobile_video and kind == "mode" and message.get("control") is True:
+                # No inbound message may re-enable input while old media is being torn down.
+                if self.phase != "active":
+                    return
+            if self._mobile_video and kind == "mode" and message.get("control") is False:
+                # A downgrade is final even during a codec preflight / media restart.
+                self._control = self._control_granted = False
+                if self.service.running:
+                    self.service.set_host_control(False)
+                self._send("mode", control=False)
+                self.changed.emit()
                 return
         if self._session_id and message.get("session", self._session_id) != self._session_id:
             return
@@ -882,7 +1012,7 @@ class DesktopConnection(QObject):
                 )
             ):
                 raise ValueError("移动会话需要编解码协商")
-            for feature in ("mobile_touch_v1", "mobile_picture_v1"):
+            for feature in ("mobile_touch_v1", "mobile_picture_v1", "mobile_video_v1"):
                 value = message.get(feature, False)
                 if type(value) is not bool or (value and not mobile):
                     raise ValueError("移动能力声明无效")
@@ -890,12 +1020,27 @@ class DesktopConnection(QObject):
             self._mobile_picture = message.get("mobile_picture_v1", False) and hasattr(
                 self.service, "mobile_picture"
             )
+            self._mobile_video = (
+                message.get("mobile_video_v1", False)
+                and self._mobile_picture
+                and hasattr(self.service, "update_live")
+            )
             mobile_audio = message.get("mobile_audio_v1", False)
             if type(mobile_audio) is not bool or (mobile_audio and not mobile):
                 raise ValueError("移动音频能力声明无效")
             self._mobile = mobile
             self._mobile_audio = mobile_audio
-            self._picture = picture_settings(message["picture"])
+            if "mobile_avc_max" in message:
+                maximum = message["mobile_avc_max"]
+                if not mobile or type(maximum) is not int or maximum not in MOBILE_AVC_LIMITS:
+                    raise ValueError("移动视频能力声明无效")
+                if self._mobile_picture:
+                    self._mobile_levels = tuple(x for x in MOBILE_AVC_LIMITS if x <= maximum)
+            self._picture = (
+                mobile_picture_settings(message["picture"])
+                if mobile
+                else picture_settings(message["picture"])
+            )
             if not isinstance(message.get("control"), bool):
                 raise ValueError("会话模式无效")
             self._control = message["control"]
@@ -914,10 +1059,9 @@ class DesktopConnection(QObject):
             self._codec_enabled = message.get("codec_selection") is True and hasattr(
                 self.service, "refresh_codecs"
             )
-            if (
-                self._codec_enabled
-                and self._live_enabled
-                and message.get("capture_selection") is True
+            if self._codec_enabled and (
+                self._mobile_video
+                or (self._live_enabled and message.get("capture_selection") is True)
             ):
                 choices_for = getattr(self.service, "capture_backends_for", None)
                 self.capture_choices = (
@@ -974,7 +1118,12 @@ class DesktopConnection(QObject):
                     **self._capture_status(),
                 )
                 return
-            self._live = {"picture": picture, "selection": selection, "capture_backend": capture}
+            self._live = {
+                "picture": picture,
+                "selection": selection,
+                "capture_backend": capture,
+                "decoder_alias": message["selection"].get("decoder"),
+            }
             self.phase = "updating"
             self._started = time.monotonic()
             try:
@@ -1023,27 +1172,45 @@ class DesktopConnection(QObject):
             revision = message.get("revision")
             if type(revision) is not int or revision <= self._revision:
                 return
-            picture = picture_settings(message["picture"])
-            selection = codec_options(message["selection"])
-            preference = codec_options(message["preference"])
-            peer_caps = checked_capabilities(message["capabilities"])
-            if self._mobile and (
-                selection["codec"] != "h264" or selection["decoder"] != "h264_mediacodec"
+            extended = self._mobile_video
+            selection = codec_options(message["selection"], mobile_video=extended)
+            preference = codec_options(message["preference"], mobile_video=extended)
+            peer_caps = checked_capabilities(message["capabilities"], mobile_video=extended)
+            if extended and (
+                selection["codec"] not in self._mobile_formats
+                or MOBILE_DECODERS.get(selection["decoder"]) != selection["codec"]
+                or revision > 2**31 - 1
+                or any(k in preference for k in CODEC_DEVICE_KEYS)
+            ):
+                raise ValueError("未协商该移动视频组合")
+            if (
+                self._mobile
+                and not extended
+                and (selection["codec"] != "h264" or selection["decoder"] != "h264_mediacodec")
             ):
                 raise ValueError("移动会话仅支持 H.264")
-            if self._mobile and (
-                picture["width"] > 1280
-                or picture["height"] > 720
-                or picture["fps"] > 30
-                or picture["bitrate_kbps"] > 4000
+            avc = selection["codec"] == "h264"
+            level = message.get("mobile_avc_level", 31 if avc else 0)
+            if "mobile_avc_level" in message and (
+                not avc or type(level) is not int or level not in self._mobile_levels
             ):
-                raise ValueError("超出移动会话画面范围")
-            self._legacy_hevc = message["selection"].get("decoder") == "hevc_pyav"
+                raise ValueError("未协商该移动视频级别")
+            picture = (
+                mobile_picture_settings(message["picture"], level, codec=selection["codec"])
+                if self._mobile
+                else picture_settings(message["picture"])
+            )
+            if self._mobile and "capture_backend" in message and not self.capture_choices:
+                raise ValueError("未协商移动采集方式")
             if self.capture_choices:
                 capture = message.get("capture_backend", "auto")
                 if capture not in self.capture_choices or (
                     self.service.running and capture != self._starting_capture
                 ):
+                    if extended and self.phase == "active":
+                        self._revision = revision
+                        self._picture_seq = 0
+                        self._confirm_mobile_video(0)
                     self._send(
                         "candidate_failed",
                         message="采集方式无效",
@@ -1055,20 +1222,39 @@ class DesktopConnection(QObject):
             transport = message.get("transport", "webrtc")
             if transport != "webrtc":
                 raise ValueError("对端版本不兼容：仅支持 WebRTC")
-            choices = compatible_choices(self.service.codec_capabilities, peer_caps, preference)
+            choices = compatible_choices(
+                self.service.codec_capabilities, peer_caps, preference, mobile_video=extended
+            )
             if selection not in choices:
                 raise ValueError("所选编解码器未通过双方能力验证")
-            if self.phase == "active" and self._previous is None:
+            if extended and self.phase == "active":
+                self._mobile_prior = (
+                    self._picture,
+                    self._selection,
+                    self._preferences,
+                    self._peer_caps,
+                    self._mobile_level,
+                    self._starting_capture,
+                )
+            elif self.phase == "active" and self._previous is None:
                 self._previous = dict(self._picture)
                 self._prior_selection = dict(self._selection)
+                self._prior_decoder_alias = self._decoder_alias
+            self._decoder_alias = message["selection"].get("decoder")
             self._rollback = False
             self._peer_caps = peer_caps
             self._picture, self._selection, self._preferences = picture, selection, preference
             self._revision = revision
+            if extended:
+                self._picture_seq = 0
             self.phase = "validating"
             self._started = time.monotonic()
+            self._mobile_level = level
+            validation = dict(picture, mobile_avc_level=level) if self._mobile else picture
+            if extended:
+                validation["mobile_video_v1"] = True
             self.service.validate_codec(
-                revision, "encoder", selection, picture, self.host.ffmpeg_path
+                revision, "encoder", selection, validation, self.host.ffmpeg_path
             )
         elif kind == "candidate_failed" and self.role == "viewer" and self._codec_enabled:
             self._remote_failure(message)
@@ -1115,6 +1301,7 @@ class DesktopConnection(QObject):
         ):
             self._previous = dict(self._picture)
             self._prior_selection = dict(self._selection)
+            self._prior_decoder_alias = self._decoder_alias
             self._offer_sent = False
             self.service.codec_capabilities = None
             self.phase = "negotiating"
@@ -1186,6 +1373,9 @@ class DesktopConnection(QObject):
             if self._mobile and not self._mobile_answered:
                 raise ValueError("移动端尚未完成 WebRTC 应答")
             self.phase = "active"
+            self._mobile_prior = None
+            if self._mobile_video:
+                self._rollback = False
             if self._mobile and self._control_granted:
                 self.service.set_host_control(True)
                 self._send("mode", control=True)
@@ -1283,6 +1473,9 @@ class DesktopConnection(QObject):
             else self.host.capture_backend,
             # A mobile viewer may take focus only after its first rendered frame.
             mobile_session=self._mobile,
+            mobile_video_revision=self._revision if self._mobile_video else 0,
+            mobile_capture_region=self._mobile_region if self._mobile_video else None,
+            mobile_avc_level=self._mobile_level if self._mobile else 0,
             mobile_audio=self._mobile_audio,
             mobile_touch=self._mobile_touch and self._control_granted,
             allow_inject=self._control and not self._mobile,
@@ -1310,6 +1503,8 @@ class DesktopConnection(QObject):
 
     def _host_prepared(self) -> None:
         if self.role == "host" and self.phase == "preparing":
+            if self._mobile_video and self._mobile_region is None:
+                self._mobile_region = getattr(self.service, "_capture_region", None)
             actual = getattr(self.service, "_host_live", None)
             fallback = (
                 self.capture_choices
@@ -1323,13 +1518,20 @@ class DesktopConnection(QObject):
                 self._picture = {**self._picture, "width": actual.width, "height": actual.height}
             # Older WebRTC clients validate these unused port fields.
             selection = self._selection
-            if self._legacy_hevc and selection and selection["decoder"] == "hevc":
-                selection = dict(selection, decoder="hevc_pyav")
+            # Older controllers match the spelling of the decoder they selected.
+            if selection and self._decoder_alias == f"{selection['decoder']}_pyav":
+                selection = dict(selection, decoder=self._decoder_alias)
             self._send(
                 "ready",
                 **(
                     {
                         "mobile_session_v1": True,
+                        **({"mobile_video_v1": True} if self._mobile_video else {}),
+                        **(
+                            {"mobile_avc_level": self._mobile_level}
+                            if self._mobile_level > 31
+                            else {}
+                        ),
                         "control": self._control_granted,
                         "text_input": self._control_granted,
                         "mobile_audio_v1": self._mobile_audio,
@@ -1503,27 +1705,70 @@ class DesktopConnection(QObject):
             self._started = time.monotonic()
             self.changed.emit()
 
+    def _confirm_mobile_video(self, seq: int) -> None:
+        confirm = getattr(self.service, "confirm_mobile_video", None)
+        if self._mobile_video and confirm:
+            confirm(self._revision, seq)
+
+    def _mobile_reply(self, seq: int, reason: str) -> None:
+        details = (
+            {"selection": self._selection, **self._capture_status()} if self._mobile_video else {}
+        )
+        self._send("mobile_applied", seq=seq, message=reason, picture=self._picture, **details)
+
     def _apply_mobile_picture(self, message: dict) -> None:
         seq = message.get("seq")
         if type(seq) is not int or not self._picture_seq < seq <= 2**53 or self._live:
             return
         self._picture_seq = seq
+        selection = self._selection
+        capture = message.get("capture_backend")
         try:
-            raw = message.get("picture")
-            limits = dict(width=1280, height=720, fps=30, bitrate_kbps=4000)
-            if not isinstance(raw, dict) or any(
-                type(raw.get(k)) is not int or raw[k] > limit for k, limit in limits.items()
+            if "capture_backend" in message and (
+                not self._mobile_video or capture not in self.capture_choices
             ):
-                raise ValueError("超出移动会话画面范围")
-            picture = self.service.mobile_picture(picture_settings(raw))
+                raise ValueError("未协商该采集方式")
+            if "mobile_avc_level" in message:
+                raise ValueError("更改视频级别需要重新协商")
+            if "selection" in message:
+                if not self._mobile_video:
+                    raise ValueError("电脑未开放编码器调整")
+                selected = codec_options(message["selection"], mobile_video=True)
+                if (
+                    selected["codec"] != selection["codec"]
+                    or selected["decoder"] != selection["decoder"]
+                    or selected
+                    not in compatible_choices(
+                        self.service.codec_capabilities,
+                        self._peer_caps,
+                        selected,
+                        mobile_video=True,
+                    )
+                ):
+                    raise ValueError("视频格式或解码器变更需要重新协商")
+                selection = selected
+            requested = mobile_picture_settings(
+                message.get("picture"), self._mobile_level, codec=selection["codec"]
+            )
+            picture = self.service.mobile_picture(requested)
         except ValueError as exc:
-            self._send("mobile_applied", seq=seq, message=str(exc), picture=self._picture)
+            self._mobile_reply(seq, str(exc))
             return
-        self._live = {"picture": picture, "selection": self._selection, "seq": seq}
+        self._live = {
+            "picture": picture,
+            "selection": selection,
+            "seq": seq,
+            "capture_backend": capture,
+        }
         self.phase = "updating"
         self._started = time.monotonic()
         try:
-            self.service.update_live(self._revision, picture, self._selection)
+            self.service.update_live(
+                self._revision,
+                picture,
+                selection,
+                **({"capture_backend": capture} if capture else {}),
+            )
         except (RuntimeError, ValueError) as exc:
             self._live_updated(self._revision, str(exc))
 
@@ -1534,17 +1779,15 @@ class DesktopConnection(QObject):
         if self.role == "host":
             if not reason:
                 self._picture, self._selection = pending["picture"], pending["selection"]
+                self._decoder_alias = pending.get("decoder_alias")
                 if pending.get("capture_backend"):
                     self._starting_capture = pending["capture_backend"]
             self._live = None
             self.phase = "active"
             if self._mobile:
-                self._send(
-                    "mobile_applied",
-                    seq=pending["seq"],
-                    message="画质调整失败，已保留原设置" if reason else "",
-                    picture=self._picture,
-                )
+                if not reason:
+                    self._confirm_mobile_video(pending["seq"])
+                self._mobile_reply(pending["seq"], "画质调整失败，已保留原设置" if reason else "")
                 self.changed.emit()
                 return
             if reason:
@@ -1636,10 +1879,17 @@ class DesktopConnection(QObject):
             side = "被控端" if self.role == "host" else "主控端"
             self._fail(f"{side}无法运行 FFmpeg，请检查该设备上的 FFmpeg 安装和路径后重试")
             return
-        if self.role == "host" and failure_type == "CaptureError":
+        if (
+            self.role == "host"
+            and failure_type == "CaptureError"
+            and not (self._mobile_video and self._mobile_prior)
+        ):
             self._fail(detail)
             return
         self._report(detail)
+        if self._mobile_video and self._rollback:
+            self._fail("恢复此前画面失败")
+            return
         if self._codec_enabled and not self._rollback:
             if self.role == "host" and self.phase == "preparing":
                 self.phase = "negotiating"
@@ -1814,6 +2064,13 @@ class DesktopConnection(QObject):
         self._visitor = ""
         self._mobile = self._mobile_answered = False
         self._mobile_audio = self._mobile_touch = self._mobile_picture = False
+        self._mobile_video = False
+        self._mobile_formats = ()
+        self._mobile_prior = None
+        self._mobile_region = None
+        self._mobile_stopping = False
+        self._mobile_levels = ()
+        self._mobile_level = 31
         self._picture_seq = 0
         self._buffer.clear()
         sock, self.socket = self.socket, None

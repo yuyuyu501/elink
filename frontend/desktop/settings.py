@@ -25,7 +25,16 @@ logger = get_logger(__name__)
 
 PICTURE_KEYS = ("width", "height", "fps", "bitrate_kbps")
 _SESSION_FIELDS = frozenset(
-    {"session_token", "motion_port", "mobile_session", "mobile_audio", "mobile_touch"}
+    {
+        "session_token",
+        "motion_port",
+        "mobile_session",
+        "mobile_video_revision",
+        "mobile_capture_region",
+        "mobile_audio",
+        "mobile_touch",
+        "mobile_avc_level",
+    }
 )
 
 
@@ -53,8 +62,11 @@ class HostSettings:
     motion_port: int = 0
     gamepad_backend: str = "vigem"
     mobile_session: bool = False
+    mobile_video_revision: int = 0
+    mobile_capture_region: tuple[int, int, int, int] | None = None
     mobile_audio: bool = False
     mobile_touch: bool = False
+    mobile_avc_level: int = 0
 
 
 @dataclass

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import cache
 from typing import Any
 
 from backend.config.schema import VideoEncodeConfig
@@ -149,6 +150,17 @@ class CodecRegistry:
         raise CodecNotFoundError(f"{codec} {kind}不可用: {name}")
 
 
+@cache
+def _pyav_av1_available() -> bool:
+    # PyAV's bundled decoder is independent of the selected external FFmpeg.
+    # Verify a real sample once, not on every stream or encoder reconfiguration.
+    from backend.media.video.codec.inprocess import InprocessDecoder
+    from backend.media.video.codec.probe import verify_backend
+
+    stream = StreamInfo(codec=CodecId.AV1, width=320, height=240)
+    return verify_backend(InprocessDecoder(stream)) is None
+
+
 def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
     """登记全部已实现的后端。
 
@@ -162,10 +174,10 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
     try:
         from backend.media.video.codec.inprocess import InprocessDecoder
     except ImportError:
+        InprocessDecoder = None
         logger.debug("PyAV is unavailable", exc_info=True)
     else:
-        for codec, name in (("h264", "h264"), ("av1", "av1_pyav")):
-            registry.register_decoder(codec, name, InprocessDecoder, priority=20)
+        registry.register_decoder("h264", "h264", InprocessDecoder, priority=20)
 
     def availability(name: str) -> Availability:
         return lambda: probe.has_encoder(name)
@@ -490,7 +502,10 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
         )
 
     for codec, name, module_path, class_name, is_hardware in decoder_specs:
-        if name == "hevc":
+        if name == "av1" and InprocessDecoder is not None and _pyav_av1_available():
+            registry.register_decoder(codec, name, InprocessDecoder, priority=20)
+            continue
+        if name == "hevc" and InprocessDecoder is not None:
             import av
 
             try:
@@ -500,7 +515,7 @@ def build_default_registry(ffmpeg_path: str = "ffmpeg") -> CodecRegistry:
             else:
                 registry.register_decoder(codec, name, InprocessDecoder, priority=20)
                 continue
-        if name.endswith(("_cuvid", "_amf", "_qsv")):
+        if InprocessDecoder is not None and name.endswith(("_cuvid", "_amf", "_qsv")):
             import av
 
             if name in av.codecs_available:

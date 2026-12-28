@@ -20,7 +20,7 @@ def available(config):
         and config.encoder == "h264_nvenc"
         and config.codec == "h264"
         # The native bridge always produces High profile.
-        and not config.h264_baseline_31
+        and not config.baseline_level
         and library_path().is_file()
     )
 

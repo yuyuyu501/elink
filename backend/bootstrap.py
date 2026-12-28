@@ -25,6 +25,7 @@ from backend.media.video.codec.probe import (
     probe_video_codecs,
     resolve_ffmpeg_path,
 )
+from backend.media.video.filter.framerate import FrameRateAdapter
 from backend.media.video.render.image_sink import ImageSinkRenderer
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.pipeline.video_pipeline import VideoPipeline
@@ -149,6 +150,7 @@ def build_send_resources(
     muxer = MpegTsMuxer(sink, config.mux)
     capture = build_capture(config)
 
+    target_fps = config.encode.framerate
     pipeline = VideoPipeline(
         capture=capture,
         encoder_factory=lambda stream, encode_config: registry.create_encoder(
@@ -158,6 +160,7 @@ def build_send_resources(
         encode_config=config.encode,
         codec=CodecId(config.encode.codec),
         queue_size=config.pipeline.queue_size,
+        filters=[FrameRateAdapter(target_fps)] if 0 < target_fps < config.capture.fps else [],
         bus=bus,
     )
 

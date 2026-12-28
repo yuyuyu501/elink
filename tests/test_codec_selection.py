@@ -93,6 +93,33 @@ def available(codec):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_av1_software_is_one_public_decoder_with_a_verified_fallback(self):
+        for names in (("av1_pyav",), ("av1",), ("av1", "av1_pyav")):
+            local = caps("decoders", {name: available("av1") for name in names})
+            self.assertEqual(checked_capabilities(local)["decoders"], {"av1": available("av1")})
+            self.assertEqual(available_implementations(local, "decoders", "av1"), ["av1"])
+            choices = compatible_choices(
+                caps("encoders", {"libsvtav1": available("av1")}), local, {"decoder": "av1_pyav"}
+            )
+            self.assertEqual([choice["decoder"] for choice in choices], ["av1"])
+        stream = StreamInfo(codec=CodecId.AV1, width=320, height=240)
+        registry = build_default_registry()
+        names = [e.name for codec, e in registry.candidates("decoders") if codec == "av1"]
+        self.assertEqual(names.count("av1"), 1)
+        self.assertNotIn("av1_pyav", names)
+        decoder = registry.create_decoder("av1", "av1_pyav", stream, VideoEncodeConfig())
+        self.assertEqual(decoder.name, "av1")
+        self.assertIsNone(verify_backend(decoder))
+        with patch("backend.registry.codec_registry._pyav_av1_available", return_value=False):
+            fallback = build_default_registry()
+            entries = [e for _, e in fallback.candidates("decoders") if e.name == "av1"]
+            self.assertEqual(len(entries), 1)
+            self.assertEqual(
+                type(entries[0].factory(stream, VideoEncodeConfig())).__name__, "Av1Decoder"
+            )
+            missing = build_default_registry("nonexistent-ffmpeg-for-av1-test")
+            self.assertNotIn("av1", missing.decoder_names("av1"))
+
     def test_legacy_and_current_hevc_are_one_software_decoder(self):
         for names in (["hevc_pyav"], ["hevc"], ["hevc_pyav", "hevc"]):
             local = caps("decoders", {name: available("hevc") for name in names})
@@ -230,9 +257,8 @@ class SelectionTests(unittest.TestCase):
 
         for codec in PROBE_SAMPLES:
             name = codec + "_pyav"
-            expected = codec if codec in ("h264", "hevc") else name
-            self.assertEqual(codec_options({"codec": codec, "decoder": name})["decoder"], expected)
-            self.assertNotIn("NVIDIA", codec_label(name))
+            self.assertEqual(codec_options({"codec": codec, "decoder": name})["decoder"], codec)
+            self.assertEqual(codec_label(name), f"软件 · {codec}")
 
     def test_inprocess_software_decodes_all_formats_with_separate_timing(self):
         from backend.media.video.codec.inprocess import InprocessDecoder
@@ -648,6 +674,164 @@ class RuntimeTests(unittest.TestCase):
 
 
 class LiveSelectionTests(unittest.TestCase):
+    def test_mobile_video_identifiers_are_not_desktop_decoder_implementations(self):
+        for codec, encoder in [("h264", "libx264"), ("hevc", "libx265"), ("av1", "libsvtav1")]:
+            for suffix in ("webrtc", "mediacodec"):
+                name = f"{codec}_{suffix}"
+                dec = {"decoders": {name: {"codec": codec, "state": "available"}}}
+                enc = {"encoders": {encoder: {"codec": codec, "state": "available"}}}
+                choice = {"codec": codec, "encoder": encoder, "decoder": name}
+                self.assertEqual(compatible_choices(enc, dec, choice, mobile_video=True), [choice])
+                if suffix == "webrtc":
+                    with self.assertRaises(ValueError):
+                        checked_capabilities(dec)
+                enc["encoders"][encoder]["state"] = "unavailable"
+                with self.assertRaises(ValueError):
+                    compatible_choices(enc, dec, choice, mobile_video=True)
+                with self.assertRaises(ValueError):
+                    checked_capabilities(dec | enc, mobile_video=True)
+
+    def test_mobile_non_avc_sdp_binds_direction_payload_and_profile(self):
+        from backend.errors.network import NetworkError
+        from backend.transport.webrtc.peer_connection import _mobile_video_payload
+
+        for codec, name, fmt, bad in (
+            ("hevc", "H265", "profile-id=1;level-id=93", "profile-id=2"),
+            ("av1", "AV1", "profile=0;level-idx=5", "profile=1"),
+        ):
+            base = f"m=video 9 UDP/TLS/RTP/SAVPF 104\r\na=sendonly\r\na=rtpmap:104 {name}/90000\r\na=fmtp:104 {fmt}\r\n"
+            pt = _mobile_video_payload(base, codec, offer=True)
+            self.assertEqual(pt, 104)
+            reply = base.replace("sendonly", "recvonly")
+            self.assertEqual(_mobile_video_payload(reply, codec, offer=False, payload=pt), pt)
+            for invalid in (
+                base,
+                reply + reply,
+                reply.replace("104", "105"),
+                reply.replace("90000", "8000"),
+                reply.replace(fmt, bad),
+                reply.replace(fmt, fmt.split(";")[1].split("=")[0] + "=999"),
+                reply.replace("video 9", "video 0"),
+            ):
+                with self.assertRaises((NetworkError, ValueError)):
+                    _mobile_video_payload(invalid, codec, offer=False, payload=pt)
+
+    def test_mobile_non_avc_keyframes_have_their_own_headers(self):
+        from backend.media.video.codec.inprocess import InprocessEncoder
+
+        for codec, name in [("hevc", "libx265"), ("av1", "libsvtav1")]:
+            stream = StreamInfo(codec=CodecId(codec), width=320, height=240, framerate=30)
+            config = VideoEncodeConfig(
+                codec=codec,
+                encoder=name,
+                mobile_video=True,
+                realtime=True,
+                on_demand_keyframes=True,
+            )
+            self.assertIsNone(config.baseline_level)
+            encoder = InprocessEncoder(stream, config)
+            with self.assertRaises((RuntimeError, ValueError)):
+                encoder._check_mobile_packets(
+                    [Packet(b"\x00\x00\x01\x26\x01", codec=CodecId(codec), keyframe=True)]
+                )
+            self.assertIsNone(
+                verify_backend(
+                    encoder, width=320, height=240, on_demand_keyframes=True, cross_period=False
+                )
+            )
+
+    def test_mobile_h264_renegotiated_encoder_matches_advertised_level(self):
+        from dataclasses import replace
+
+        from backend.media.packet import split_annexb
+        from backend.media.video.codec.inprocess import InprocessEncoder
+
+        stream = StreamInfo(width=1280, height=720, framerate=30)
+        config = VideoEncodeConfig(
+            encoder="libx264", realtime=True, on_demand_keyframes=True, mobile_avc_level=52
+        )
+        encoder = InprocessEncoder(stream, config)
+        encoder.open()
+        try:
+            frame = Frame(data=bytes(1280 * 720 * 4), width=1280, height=720)
+            first = encoder.encode(frame)[0]
+            update = encoder.request_update(
+                stream.copy_with(width=1920, height=1080, framerate=60),
+                replace(config, bitrate_kbps=10000),
+            )
+            second = encoder.encode(frame.with_data(frame.data, pts=3000))[0]
+            self.assertIsNone(update.result(timeout=2))
+            for packet in (first, second):
+                self.assertTrue(packet.keyframe)
+                sps = next(nal for nal in split_annexb(packet.data) if nal[0] & 31 == 7)
+                self.assertEqual((sps[1], sps[2] & 64, sps[3]), (66, 64, 52))
+        finally:
+            encoder.close()
+
+    def test_mobile_keyframes_require_constrained_baseline_within_the_negotiated_level(self):
+        from backend.media.video.codec.inprocess import InprocessEncoder
+
+        encoder = InprocessEncoder(
+            StreamInfo(width=1280, height=720, framerate=30),
+            VideoEncodeConfig(encoder="libx264", mobile_avc_level=42),
+        )
+        for sps in (
+            b"",
+            b"\x67\x42",
+            b"\x67\x64\x40\x2a",
+            b"\x67\x42\x80\x2a",
+            b"\x67\x42\xc0\x34",
+        ):
+            with self.subTest(sps=sps), self.assertRaises(RuntimeError):
+                encoder._check_mobile_packets([Packet(b"\x00\x00\x01" + sps, keyframe=True)])
+        lower = Packet(b"\x00\x00\x01\x67\x42\xc0\x1f", keyframe=True)
+        self.assertEqual(encoder._check_mobile_packets([lower]), [lower])
+
+    def test_mobile_sdp_binds_level_to_the_offered_payload_without_global_changes(self):
+        import asyncio
+
+        from aiortc import RTCConfiguration, RTCPeerConnection, RTCRtpSender
+
+        from backend.errors.network import NetworkError
+        from backend.transport.webrtc.peer_connection import _mobile_sdp
+
+        async def run():
+            pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+            try:
+                transceiver = pc.addTransceiver("video", direction="sendonly")
+                original = RTCRtpSender.getCapabilities("video").codecs
+                transceiver.setCodecPreferences(
+                    [c for c in original if c.parameters.get("profile-level-id") == "42e01f"]
+                )
+                offer = await pc.createOffer()
+                legacy, legacy_pt = _mobile_sdp(offer.sdp, 31, offer=True)
+                self.assertEqual(legacy, offer.sdp)
+                legacy_answer = legacy.replace("a=sendonly", "a=recvonly")
+                self.assertEqual(
+                    _mobile_sdp(legacy_answer, 31, offer=False, payload=legacy_pt),
+                    (legacy_answer, legacy_pt),
+                )
+                offer.sdp, pt = _mobile_sdp(offer.sdp, 52, offer=True)
+                await pc.setLocalDescription(offer)
+                sdp = pc.localDescription.sdp
+                self.assertIn("profile-level-id=42e034", sdp)
+                self.assertEqual(RTCRtpSender.getCapabilities("video").codecs, original)
+                answer = sdp.replace("a=sendonly", "a=recvonly")
+                self.assertEqual(_mobile_sdp(answer, 52, offer=False, payload=pt)[1], pt)
+                for invalid in (
+                    sdp,
+                    answer.replace("42e034", "42e01f"),
+                    answer.replace("packetization-mode=1", "packetization-mode=0"),
+                ):
+                    with self.assertRaises(NetworkError):
+                        _mobile_sdp(invalid, 52, offer=False, payload=pt)
+                with self.assertRaises(NetworkError):
+                    _mobile_sdp(answer, 52, offer=False, payload=pt + 1)
+            finally:
+                await pc.close()
+
+        asyncio.run(run())
+
     def test_mobile_h264_bitstream_uses_constrained_baseline_level_31(self):
         from backend.media.video.codec.inprocess import InprocessEncoder
 

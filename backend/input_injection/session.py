@@ -29,6 +29,7 @@ class InputSession:
         self._allow_text = allow_text
         self._allow_touch = allow_touch
         self._touch_seq = 0
+        self._touch_at = 0.0
         self._inject = inject
         self._notify = notify
         self._expired = False
@@ -64,6 +65,9 @@ class InputSession:
                 if epoch != self.epoch or not active:
                     expired_at = self._expired_at
                     self.release()
+                    if active and self._held:
+                        # 旧代次仍有按键未释放，不确认新焦点或恢复请求。
+                        return False
                     self._touch_seq = 0
                     self._motion_seq = 0
                     self._motion_total = [0, 0]
@@ -199,16 +203,9 @@ class InputSession:
                     message, pressed=False, extra={**message.extra, "positioned": True}
                 )
             if kind == EventType.TOUCH:
-                try:
-                    result = self._inject(message)
-                except Exception:
-                    logger.warning("原生触控不可用", exc_info=True)
-                    result = False
-                if not result:
-                    self._allow_touch = False
-                    if self._notify:
-                        self._notify(ControlCommand("touch_failed", {"epoch": self.epoch}))
+                if not self._submit_touch(message):
                     return False
+                result = True
                 for contact in contacts:
                     identifier = contact["id"]
                     if contact["phase"] in {"up", "cancel"}:
@@ -226,9 +223,34 @@ class InputSession:
                         (self._applied_at - self._recovered_at) * 1000, 2
                     )
                     self._recovered_at = None
-            if key is not None and not message.pressed:
+            if key is not None and not message.pressed and result is not False:
                 self._held.pop(key, None)
             return bool(result)
+
+    def _submit_touch(self, frame: InputEvent) -> bool:
+        # Caller holds the session lock. Only the adapter knows the last accepted pixels.
+        try:
+            if self._inject(frame):
+                self._touch_at = time.monotonic()
+                return True
+        except Exception:
+            logger.warning("原生触控不可用", exc_info=True)
+        self._touch_contacts.clear()
+        self._allow_touch = False
+        if self._notify:
+            self._notify(ControlCommand("touch_failed", {"epoch": self.epoch}))
+        return False
+
+    def _touch_frame(self, phase: str) -> InputEvent:
+        return InputEvent(
+            event_type=EventType.TOUCH,
+            extra={
+                "epoch": self.epoch,
+                "contacts": [
+                    {**contact, "phase": phase} for contact in self._touch_contacts.values()
+                ],
+            },
+        )
 
     def progress(self):
         with self._lock:
@@ -267,25 +289,16 @@ class InputSession:
             first_error = None
             if self._touch_contacts:
                 try:
-                    self._inject(
-                        InputEvent(
-                            event_type=EventType.TOUCH,
-                            extra={
-                                "contacts": [
-                                    {**contact, "phase": "cancel"}
-                                    for contact in self._touch_contacts.values()
-                                ]
-                            },
-                        )
-                    )
+                    self._inject(self._touch_frame("cancel"))
                 except Exception as exc:
                     first_error = exc
                 finally:
                     self._touch_contacts.clear()
-            for key, event in list(self._held.items()):
+            for key, event in reversed(list(self._held.items())):
                 try:
-                    self._inject(event)
-                    self._held.pop(key, None)
+                    # 旧注入接口成功时可能返回 None；明确失败则留待下次释放。
+                    if self._inject(event) is not False:
+                        self._held.pop(key, None)
                 except Exception as exc:
                     first_error = first_error or exc
             if first_error is not None:
@@ -299,7 +312,8 @@ class InputSession:
 
     def watchdog(self) -> None:
         with self._lock:
-            gap = time.monotonic() - self.heartbeat
+            now = time.monotonic()
+            gap = now - self.heartbeat
             if self.active and gap > self.timeout_s:
                 logger.warning("输入心跳超时 epoch=%d 间隔=%.3fs", self.epoch, gap)
                 self.release()
@@ -307,3 +321,6 @@ class InputSession:
                 self._expired_at = time.monotonic()
                 self._last_notice = float("-inf")
                 self._notify_timeout()
+            elif self.active and self._touch_contacts and now - self._touch_at >= 0.05:
+                # Windows needs UPDATE even without Android MOVE. Never renew the input lease.
+                self._submit_touch(self._touch_frame("move"))

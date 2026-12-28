@@ -162,6 +162,77 @@ class PeerConnection:
         )
 
 
+def _mobile_video_payload(sdp: str, codec: str, *, offer: bool, payload: int | None = None) -> int:
+    """Match one active payload, including the answer's direction and format parameters."""
+    from aiortc.sdp import SessionDescription
+
+    videos = [m for m in SessionDescription.parse(sdp).media if m.kind == "video"]
+    if codec not in ("hevc", "av1") or len(videos) != 1:
+        raise NetworkError("移动视频格式无效")
+    media = videos[0]
+    directions = ("sendonly", "sendrecv") if offer else ("recvonly", "sendrecv")
+    if not media.port or media.direction not in directions or len(media.fmt) != 1:
+        raise NetworkError("移动视频方向或载荷无效")
+    mime = "video/h265" if codec == "hevc" else "video/av1"
+    for c in media.rtp.codecs:
+        if (
+            c.mimeType.lower() != mime
+            or c.clockRate != 90000
+            or c.payloadType not in media.fmt
+            or (not offer and payload != c.payloadType)
+        ):
+            continue
+        params = c.parameters
+        expected = (
+            {"profile-id": "1", "tier-flag": "0", "sprop-max-don-diff": "0"}
+            if codec == "hevc"
+            else {"profile": "0", "tier": "0"}
+        )
+        if codec == "hevc":
+            levels = {30, 60, 63, 90, 93, 120, 123, 150, 153, 156, 180, 183, 186}
+            level = params.get("level-id")
+        else:
+            levels = range(24)
+            level = params.get("level-idx")
+        if level is not None and str(level) not in {str(i) for i in levels}:
+            continue
+        if all(str(params.get(k, default)) == default for k, default in expected.items()):
+            return c.payloadType
+    raise NetworkError("对端未确认约定的视频格式或载荷")
+
+
+def _mobile_sdp(
+    sdp: str, level: int, *, offer: bool, payload: int | None = None
+) -> tuple[str, int]:
+    """Constrain the single mobile video payload without changing aiortc's global codec list."""
+    from aiortc.sdp import SessionDescription
+
+    from backend.config.schema import MOBILE_AVC_LIMITS
+
+    description = SessionDescription.parse(sdp)
+    video = [m for m in description.media if m.kind == "video" and m.port != 0]
+    if level not in MOBILE_AVC_LIMITS or len(video) != 1:
+        raise NetworkError("移动视频协商无效")
+    media = video[0]
+    if not offer and media.direction not in ("recvonly", "sendrecv"):
+        raise NetworkError("对端未接收移动视频")
+    profile = f"42e0{level:02x}"
+    for codec in media.rtp.codecs:
+        if (
+            codec.mimeType.lower() == "video/h264"
+            and codec.clockRate == 90000
+            and codec.payloadType in media.fmt
+            and (offer or codec.payloadType == payload)
+            and str(codec.parameters.get("packetization-mode")) == "1"
+            and str(codec.parameters.get("profile-level-id")).lower()
+            == ("42e01f" if offer else profile)
+        ):
+            if offer:
+                codec.parameters["profile-level-id"] = profile
+            return (str(description) if offer and level != 31 else sdp), codec.payloadType
+    raise NetworkError("对端未确认当前 H.264 级别或分包方式")
+
+
 class RtcSession:
     """Actual aiortc session, signaled over the existing desktop connection."""
 
@@ -173,6 +244,7 @@ class RtcSession:
         from backend.control_channel.datachannel import RtcControlChannel
 
         self.service, self.config, self.settings = service, config, settings
+        self.mobile_confirmation = (getattr(settings, "mobile_video_revision", 0), 0)
         self.metrics = service._video_metrics
         self.renderer = renderer
         self.loop = asyncio.get_running_loop()
@@ -323,6 +395,7 @@ class RtcSession:
 
         from backend.media.frame import Frame
 
+        output = None
         try:
             if track.kind == "audio":
                 from backend.platform import detect
@@ -337,11 +410,7 @@ class RtcSession:
                 output = WasapiPlayback()
                 self.service._audio_output = output
                 output.volume = self.settings.volume / 100
-                try:
-                    output.open()
-                except Exception as exc:
-                    self.service.log.emit(f"系统声音播放不可用：{exc}", "warn")
-                    return
+                output.open()
                 resampler = av.AudioResampler(format="fltp", layout="stereo", rate=48000)
             while not self.service._stop.is_set():
                 image = await track.recv()
@@ -356,9 +425,25 @@ class RtcSession:
                         stats["audio_frames"] = stats.get("audio_frames", 0) + 1
         except (MediaStreamError, asyncio.CancelledError):
             if not self._closing and not self.service._stop.is_set():
-                self.fail(NetworkError("WebRTC 媒体轨道已结束"))
+                if track.kind == "audio":
+                    self.service.stats.extra["audio_playback"] = "ended"
+                    self.service.log.emit("系统声音轨道已结束，继续显示画面", "warn")
+                else:
+                    self.fail(NetworkError("WebRTC 媒体轨道已结束"))
         except Exception as exc:
-            self.fail(exc)
+            if track.kind == "audio":
+                self.service.stats.extra["audio_playback"] = "failed"
+                self.service.log.emit(f"系统声音播放不可用：{type(exc).__name__}", "warn")
+            else:
+                self.fail(exc)
+        finally:
+            if output is not None:
+                if self.service._audio_output is output:
+                    self.service._audio_output = None
+                try:
+                    output.close()
+                except Exception:
+                    self.service.log.emit("系统声音输出关闭失败", "warn")
 
     async def prepare(self):
         import copy
@@ -470,7 +555,8 @@ class RtcSession:
             self.service._pipeline.capture = capture
             video = DesktopTrack(capture, self.fail, self.metrics)
             self.tracks.append(video)
-            if preferred or not detect().is_windows:
+            # A mobile ready response must name the running backend, not a pending auto policy.
+            if preferred or self.config.encode.mobile_video or not detect().is_windows:
                 await video.ready.wait()
                 if self._failure:
                     raise self._failure
@@ -492,7 +578,9 @@ class RtcSession:
             ):
                 self.tracks.append(
                     LoopbackTrack(
-                        lambda exc: self.service.log.emit(f"系统声音采集不可用：{exc}", "warn")
+                        lambda exc: self.service.log.emit(
+                            f"系统声音采集不可用：{type(exc).__name__}", "warn"
+                        )
                     )
                 )
                 self.pc.addTrack(self.tracks[-1])
@@ -534,7 +622,7 @@ class RtcSession:
                     for c in RTCRtpSender.getCapabilities("video").codecs
                     if c.mimeType.lower() == mime
                 ]
-                if host and self.config.encode.h264_baseline_31:
+                if host and self.config.encode.baseline_level:
                     preferences = [
                         c
                         for c in preferences
@@ -567,7 +655,14 @@ class RtcSession:
             transport._send_rtp = send
         if host:
             self.service.host_prepared.emit()
-            await self.pc.setLocalDescription(await self.pc.createOffer())
+            offer = await self.pc.createOffer()
+            if self.config.encode.mobile_avc_level:
+                offer.sdp, self._mobile_payload = _mobile_sdp(
+                    offer.sdp, self.config.encode.mobile_avc_level, offer=True
+                )
+            elif self.config.encode.mobile_video:
+                self._mobile_payload = _mobile_video_payload(offer.sdp, codec, offer=True)
+            await self.pc.setLocalDescription(offer)
             self.service.rtc_signal.emit({"type": "offer", "sdp": self.pc.localDescription.sdp})
 
     async def signal(self, value):
@@ -583,6 +678,17 @@ class RtcSession:
         expected = "answer" if self.service.mode == "host" else "offer"
         if value["type"] != expected:
             raise NetworkError("WebRTC 会话描述角色不匹配")
+        if expected == "answer" and self.config.encode.mobile_avc_level:
+            _mobile_sdp(
+                value["sdp"],
+                self.config.encode.mobile_avc_level,
+                offer=False,
+                payload=self._mobile_payload,
+            )
+        elif expected == "answer" and self.config.encode.mobile_video:
+            _mobile_video_payload(
+                value["sdp"], self.config.encode.codec, offer=False, payload=self._mobile_payload
+            )
         await self.pc.setRemoteDescription(RTCSessionDescription(**value))
         if value["type"] == "offer":
             await self.pc.setLocalDescription(await self.pc.createAnswer())
@@ -822,7 +928,13 @@ class RtcSession:
         network_bytes = 0
         payload_bytes = 0
         feedback = None
+        audio_packets = None
         for item in report.values():
+            if getattr(item, "kind", None) == "audio":
+                if item.type == "outbound-rtp" and hasattr(item, "packetsSent"):
+                    audio_packets = (audio_packets or 0) + item.packetsSent
+                elif item.type == "inbound-rtp" and hasattr(item, "packetsReceived"):
+                    extra["audio_received_packets"] = item.packetsReceived
             if item.type == "outbound-rtp" and item.kind == "video":
                 payload_bytes += item.bytesSent
             if item.type == "transport":
@@ -842,6 +954,16 @@ class RtcSession:
         interval = now - self._last_stats
         pipeline_stats = self.service._pipeline.stats
         host = self.service.mode == "host"
+        if host:
+            loopback = next((t for t in getattr(self, "tracks", ()) if t.kind == "audio"), None)
+            if loopback is not None:
+                extra["audio_capture"] = {
+                    "state": loopback.capture_state(now),
+                    "frames": loopback.frames,
+                    **({"packets": audio_packets} if audio_packets is not None else {}),
+                }
+        elif self.service._audio_output is not None:
+            extra["audio_output_samples"] = self.service._audio_output.rendered_samples
         frames = pipeline_stats.frames_encoded if host else self.service._presented
         stats.fps = (frames - self._last_frames) / interval
         stats.bitrate_kbps = max(0, network_bytes - self._last_bytes) * 8 / interval / 1000
@@ -894,13 +1016,25 @@ class RtcSession:
             pipeline_stats.extra["decode_call_ms"] = self.adapter.decode_ms
             pipeline_stats.extra["pixel_convert_ms"] = self.adapter.convert_ms
         if host and self.control.state == "open":
+            revision, seq = getattr(self, "mobile_confirmation", (0, 0))
+            mobile_fields = {}
+            if revision:
+                mobile_fields = {
+                    "revision": revision,
+                    "applied_seq": seq,
+                    "codec": self.config.encode.codec,
+                    "capture_actual": getattr(capture, "backend", ""),
+                }
+
             self.control.send_command(
                 ControlCommand(
                     "host_stats",
                     {
                         "encoder": self.settings.encoder,
                         "rtt_ms": extra.get("rtt_ms"),
-                        "video": {
+                        **({"audio": extra["audio_capture"]} if "audio_capture" in extra else {}),
+                        "video": mobile_fields
+                        | {
                             k: window[k]
                             for k in (
                                 "requested_fps",

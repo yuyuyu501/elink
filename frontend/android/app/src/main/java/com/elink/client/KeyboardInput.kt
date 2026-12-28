@@ -9,10 +9,25 @@ internal fun virtualKey(code: Int): Int? = when (code) {
     in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 65 + code - KeyEvent.KEYCODE_A
     in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 -> 48 + code - KeyEvent.KEYCODE_0
     in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_F12 -> 112 + code - KeyEvent.KEYCODE_F1
+    in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> 96 + code - KeyEvent.KEYCODE_NUMPAD_0
+    KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> 106
+    KeyEvent.KEYCODE_NUMPAD_ADD -> 107
+    KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 109
+    KeyEvent.KEYCODE_NUMPAD_DOT -> 110
+    KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 111
+    KeyEvent.KEYCODE_NUM_LOCK -> 144
+    KeyEvent.KEYCODE_INSERT -> 45
+    KeyEvent.KEYCODE_CAPS_LOCK -> 20
+    KeyEvent.KEYCODE_SCROLL_LOCK -> 145
+    KeyEvent.KEYCODE_SYSRQ -> 44
+    KeyEvent.KEYCODE_BREAK -> 19
+    KeyEvent.KEYCODE_META_LEFT -> 91
+    KeyEvent.KEYCODE_META_RIGHT -> 92
     KeyEvent.KEYCODE_DEL -> 8
     KeyEvent.KEYCODE_TAB -> 9
     KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> 13
-    KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> 16
+    KeyEvent.KEYCODE_SHIFT_LEFT -> 16
+    KeyEvent.KEYCODE_SHIFT_RIGHT -> 161
     KeyEvent.KEYCODE_CTRL_LEFT, KeyEvent.KEYCODE_CTRL_RIGHT -> 17
     KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> 18
     KeyEvent.KEYCODE_ESCAPE -> 27
@@ -53,17 +68,18 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     private val pointer = PointerInput(input, ViewConfiguration.get(context).scaledTouchSlop,
         ViewConfiguration.getLongPressTimeout(), 36f * resources.displayMetrics.density)
     private val touch = TouchInput(input)
+    private var gestureEpoch: Long? = null
     var inputMode: InputMode = InputMode.SCREEN_TOUCH
         set(value) {
             if (field != value) {
-                cancelCanvasInput(pointer, touch, input)
+                cancelGesture()
                 field = value
             }
         }
     private var editing = false
     private val ime get() = context.getSystemService(InputMethodManager::class.java)
     var geometry = session.video
-        set(value) { if (field != value) { pointer.cancel(); touch.cancel() }; field = value }
+        set(value) { if (field != value) cancelGesture(); field = value }
     init {
         isFocusableInTouchMode = true
         isFocusable = true
@@ -72,7 +88,12 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) requestFocus()
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            requestFocus()
+            gestureEpoch = input.liveEpoch
+        }
+        // A fallback or a recovered epoch must not turn the tail of a touch into a click.
+        if (gestureEpoch == null || gestureEpoch != input.liveEpoch) return true
         if (event.isFromSource(InputDevice.SOURCE_MOUSE) && inputMode != InputMode.POINTER) return false
         pointer.directDrag = inputMode == InputMode.SCREEN_TOUCH
         return if (inputMode == InputMode.TABLET_TOUCH) {
@@ -88,14 +109,18 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
         return if (inputMode == InputMode.POINTER) pointer.onEvent(event, geometry, width, height) else false
     }
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        cancelGesture()
+    }
+    private fun cancelGesture() {
+        gestureEpoch = null
         cancelCanvasInput(pointer, touch, input)
     }
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) cancelCanvasInput(pointer, touch, input)
+        if (!hasWindowFocus) cancelGesture()
     }
     fun cancelInput() {
-        cancelCanvasInput(pointer, touch, input)
+        cancelGesture()
         hideKeyboard()
         clearFocus()
     }
@@ -111,7 +136,8 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
                 KeyEvent.KEYCODE_CTRL_RIGHT, KeyEvent.KEYCODE_ALT_RIGHT, KeyEvent.KEYCODE_NUMPAD_ENTER -> true
                 else -> extendedKey(vk)
             }
-            input.key(vk, event.action == KeyEvent.ACTION_DOWN, extended)
+            input.key(vk, event.action == KeyEvent.ACTION_DOWN, extended,
+                owner = event.deviceId to event.keyCode, repeat = event.repeatCount > 0)
             return true
         }
         return false
@@ -119,6 +145,7 @@ internal class RemoteCanvas(context: Context, private val session: RemoteSession
     fun showKeyboard() {
         if (session.textAllowed && isAttachedToWindow && hasWindowFocus() && requestFocus()) {
             // A newly attached canvas takes hardware focus without automatically opening the IME.
+            cancelGesture()
             editing = true
             ime?.restartInput(this)
             ime?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)

@@ -19,6 +19,20 @@ class ConfigError(ElinkError):
 WINDOWS_CAPTURE_BACKENDS = ("d3d11", "dxcam", "dxgi", "wgc")
 
 
+# Constrained Baseline: maximum macroblocks/frame, macroblocks/s and application kbps.
+# 3.1 is the original mobile contract, not a decoder capability inferred from screen size.
+MOBILE_AVC_LIMITS = {
+    31: (3600, 108000, 4000),
+    32: (5120, 216000, 20000),
+    40: (8192, 245760, 20000),
+    41: (8192, 245760, 50000),
+    42: (8704, 522240, 50000),
+    50: (22080, 589824, 50000),
+    51: (36864, 983040, 50000),
+    52: (36864, 2073600, 50000),
+}
+
+
 @dataclass
 class CaptureConfig:
     """屏幕采集。``region`` 为 (x, y, width, height)，None 表示主显示器全屏。"""
@@ -59,6 +73,19 @@ class VideoEncodeConfig:
     framerate: float = 0.0
     on_demand_keyframes: bool = False
     h264_baseline_31: bool = False
+    mobile_avc_level: int = 0
+    mobile_video: bool = False
+
+    @property
+    def baseline_level(self) -> str | None:
+        if self.codec != "h264":
+            return None
+        level = self.mobile_avc_level or (31 if self.h264_baseline_31 else 0)
+        if not level:
+            return None
+        if level not in MOBILE_AVC_LIMITS:
+            raise ConfigError("不支持的移动 H.264 级别")
+        return f"{level // 10}.{level % 10}"
 
 
 @dataclass

@@ -105,6 +105,8 @@ class NativeTouchInjector:
         self.region = region
         self.api = user32 if api is None else api
         self.active: dict[int, tuple[int, int]] = {}
+        self.last_error: int | None = None
+        self._last_frame_at: float | None = None
         if self.api is None:
             self.available = False
         else:
@@ -116,6 +118,7 @@ class NativeTouchInjector:
             logger.info("Windows 原生触控注入不可用，将使用鼠标兼容路径")
 
     def inject(self, event: protocol.InputEvent) -> bool:
+        self.last_error = None
         contacts = event.extra.get("contacts")
         if not self.available or not isinstance(contacts, list) or not 1 <= len(contacts) <= 10:
             return False
@@ -191,14 +194,30 @@ class NativeTouchInjector:
             top + round(y * (height - 1) / 65535),
         )
 
-    def _submit(self, items) -> bool:
+    def _submit(self, items, *, cleanup: bool = False) -> bool:
         # ERROR_NOT_READY: implicit timestamps may collide in the same time slot.
         for attempt in range(3):
-            if self.api.InjectTouchInput(len(items), items):
-                return True
-            error = getattr(ctypes, "get_last_error", lambda: 0)()
+            try:
+                if self.api.InjectTouchInput(len(items), items):
+                    self._last_frame_at = time.monotonic()
+                    return True
+                error = getattr(ctypes, "get_last_error", lambda: 0)()
+            except OSError as exc:
+                # An exception must take the same one-shot cleanup path as a FALSE return.
+                error = getattr(exc, "winerror", None) or exc.errno or 0
             if error != 21 or attempt == 2:
-                logger.warning("InjectTouchInput 失败，WinError=%d，触点数=%d", error, len(items))
+                if not cleanup:
+                    self.last_error = error
+                elapsed = (
+                    (time.monotonic() - self._last_frame_at) * 1000 if self._last_frame_at else 0
+                )
+                logger.warning(
+                    "InjectTouchInput %s失败，WinError=%d，触点数=%d，帧间隔=%.1fms",
+                    "清理" if cleanup else "提交",
+                    error,
+                    len(items),
+                    elapsed,
+                )
                 break
             time.sleep(0.001)
         return False
@@ -213,5 +232,6 @@ class NativeTouchInjector:
             info.pointerId = identifier + 1
             info.pointerFlags = POINTER_FLAG_CANCELED | POINTER_FLAG_UP
             info.ptPixelLocation = _POINT(*point)
-        if self._submit(items):
-            self.active.clear()
+        # Do not resubmit stale contacts if Windows has already cancelled the interaction.
+        self.active.clear()
+        self._submit(items, cleanup=True)

@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from backend.media.frame import Frame, PixelFormat
+import numpy as np
+
+from backend.media.frame import Frame, FrameDomain, PixelFormat
 
 
 class BaseVideoFilter(ABC):
@@ -27,16 +29,33 @@ class BaseVideoFilter(ABC):
         """释放资源；默认无资源可放。"""
 
 
-def bgra_to_rgb(data: bytes, width: int, height: int) -> bytes:
-    """BGRA -> RGB 紧密排列（去掉 alpha）。
+def _pixels(frame: Frame) -> np.ndarray:
+    if frame.domain is not FrameDomain.CPU:
+        raise ValueError("GPU 帧需要先下载到 CPU")
+    if frame.pixel_format not in (PixelFormat.BGRA, PixelFormat.RGBA, PixelFormat.RGB):
+        raise ValueError(f"不支持的源像素格式: {frame.pixel_format}")
+    channels = int(frame.pixel_format.bytes_per_pixel)
+    if frame.linesize < frame.width * channels:
+        raise ValueError("视频帧行宽不足")
+    # 只读可见像素，行末对齐字节不属于下一个像素。
+    return np.ndarray(
+        (frame.height, frame.width, channels),
+        dtype=np.uint8,
+        buffer=frame.data,
+        strides=(frame.linesize, channels, 1),
+    )
 
-    用步长切片赋值把逐像素搬运交给 C 层，避免 Python 循环成为渲染瓶颈。
-    """
-    out = bytearray(width * height * 3)
-    out[0::3] = data[2::4]
-    out[1::3] = data[1::4]
-    out[2::3] = data[0::4]
-    return bytes(out)
+
+def rgb_bytes(frame: Frame) -> bytes:
+    """去掉透明度和行填充，供滤镜与 PNG 输出共用。"""
+    pixels = _pixels(frame)
+    rgb = pixels[..., 2::-1] if frame.pixel_format is PixelFormat.BGRA else pixels[..., :3]
+    return rgb.tobytes()
+
+
+def bgra_to_rgb(data: bytes, width: int, height: int) -> bytes:
+    """兼容紧密排列的 BGRA 输入。"""
+    return rgb_bytes(Frame(data=data, width=width, height=height))
 
 
 class PixelFormatConverter(BaseVideoFilter):
@@ -53,33 +72,15 @@ class PixelFormatConverter(BaseVideoFilter):
         if frame.pixel_format is self.target:
             return frame
 
-        source = frame.pixel_format
-        if source not in (PixelFormat.BGRA, PixelFormat.RGBA, PixelFormat.RGB):
-            raise ValueError(f"不支持的源像素格式: {source}")
-
-        data = bytes(frame.data)
-        width, height = frame.width, frame.height
-
         if self.target is PixelFormat.RGB:
-            if source is PixelFormat.BGRA:
-                out = bgra_to_rgb(data, width, height)
-            elif source is PixelFormat.RGBA:
-                out = bytearray(width * height * 3)
-                out[0::3] = data[0::4]
-                out[1::3] = data[1::4]
-                out[2::3] = data[2::4]
-                out = bytes(out)
-            else:
-                out = data
+            out = rgb_bytes(frame)
         else:
-            # 4 字节通道之间的重排
-            if source is PixelFormat.RGB:
+            if frame.pixel_format is PixelFormat.RGB:
                 raise ValueError("RGB -> BGRA/RGBA 请先补齐 alpha 通道")
-            order = (2, 1, 0, 3) if self.target is PixelFormat.BGRA else (0, 1, 2, 3)
-            out_array = bytearray(len(data))
-            for channel in range(3):
-                out_array[channel::4] = data[order[channel] :: 4]
-            out_array[3::4] = b"\xff" * (width * height)
-            out = bytes(out_array)
+            pixels = _pixels(frame)
+            converted = np.empty_like(pixels, order="C")
+            converted[..., :3] = pixels[..., 2::-1]
+            converted[..., 3] = pixels[..., 3]
+            out = converted.tobytes()
 
         return frame.with_data(out, pixel_format=self.target, linesize=0)

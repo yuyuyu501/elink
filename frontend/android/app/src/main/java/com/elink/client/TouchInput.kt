@@ -11,101 +11,58 @@ internal enum class InputMode(val label: String) {
 
 /** Sends complete, ordered contact snapshots for Windows touch injection. */
 internal class TouchInput(private val input: InputChannel) {
-    private data class Active(val x: Int, val y: Int)
-
-    private val contacts = linkedMapOf<Int, Active>()
+    private var contacts = linkedMapOf<Int, Position>()
+    private var epoch: Long? = null
 
     fun cancel() {
-        if (contacts.isEmpty()) return
-        input.touch(contacts.map { (id, point) -> TouchContact(id, point.x, point.y, "cancel") })
+        if (epoch == input.liveEpoch && contacts.isNotEmpty()) {
+            input.touch(contacts.map { (id, p) -> TouchContact(id, p.x, p.y, "cancel") })
+        }
         contacts.clear()
+        epoch = null
     }
 
     fun onEvent(event: MotionEvent, geometry: VideoGeometry, width: Int, height: Int): Boolean {
-        if (!input.active) {
+        val action = event.actionMasked
+        when (action) {
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> { cancel(); return true }
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> Unit
+            else -> return false
+        }
+        val index = event.actionIndex
+        val id = if (action == MotionEvent.ACTION_MOVE) null else event.getPointerId(index)
+        val points = (0 until event.pointerCount).associate { i ->
+            event.getPointerId(i) to geometry.position(event.getX(i), event.getY(i), width, height)
+        }
+        frame(action, id, points)
+        return true
+    }
+
+    // Never partially commit a MOVE: the last pointer may already be outside the video.
+    internal fun frame(action: Int, changed: Int?, points: Map<Int, Position?>) {
+        if (action == MotionEvent.ACTION_DOWN) {
             cancel()
-            return false
+            epoch = input.liveEpoch
         }
-        when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                val actionIndex = event.actionIndex
-                val pointerId = event.getPointerId(actionIndex)
-                val point = position(event, actionIndex, geometry, width, height) ?: run {
-                    cancel()
-                    return true
-                }
-                if (pointerId in contacts || contacts.size >= MAX_CONTACTS) {
-                    cancel()
-                    return true
-                }
-                updateActivePointers(event, geometry, width, height) ?: run {
-                    cancel()
-                    return true
-                }
-                contacts[pointerId] = Active(point.x, point.y)
-                input.touch(snapshot { id -> if (id == pointerId) "down" else "move" })
-                return true
-            }
-
-            MotionEvent.ACTION_MOVE -> {
-                if (contacts.isEmpty()) return true
-                if (updateActivePointers(event, geometry, width, height) == null) {
-                    cancel()
-                    return true
-                }
-                input.touch(snapshot { "move" })
-                return true
-            }
-
-            MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP -> {
-                val actionIndex = event.actionIndex.coerceIn(0, event.pointerCount - 1)
-                val pointerId = event.getPointerId(actionIndex)
-                if (pointerId !in contacts) return true
-                if (updateActivePointers(event, geometry, width, height, excludedId = pointerId) == null) {
-                    cancel()
-                    return true
-                }
-                input.touch(snapshot { id -> if (id == pointerId) "up" else "move" })
-                contacts.remove(pointerId)
-                return true
-            }
-
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_OUTSIDE -> {
-                cancel()
-                return true
-            }
+        if (epoch == null || epoch != input.liveEpoch) return cancel()
+        val down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN
+        val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP
+        if (points.size !in 1..10 || !points.keys.containsAll(contacts.keys) ||
+            points.size != contacts.size + (if (down) 1 else 0) ||
+            (down && (changed !in points || changed in contacts)) || (up && changed !in contacts)) {
+            return cancel()
         }
-        return true
-    }
-
-    private fun updateActivePointers(
-        event: MotionEvent,
-        geometry: VideoGeometry,
-        width: Int,
-        height: Int,
-        excludedId: Int? = null
-    ): Boolean? {
-        for (index in 0 until event.pointerCount) {
-            val id = event.getPointerId(index)
-            if (id !in contacts || id == excludedId) continue
-            val point = position(event, index, geometry, width, height) ?: return null
-            contacts[id] = Active(point.x, point.y)
+        val next = linkedMapOf<Int, Position>()
+        val snapshot = points.map { (id, point) ->
+            if (id !in 0..31) return cancel()
+            val lifting = up && changed == id
+            val position = (if (lifting) contacts[id] else point) ?: return cancel()
+            if (!lifting) next[id] = position
+            val phase = if (lifting) "up" else if (down && id == changed) "down" else "move"
+            TouchContact(id, position.x, position.y, phase)
         }
-        return true
-    }
-
-    private fun position(
-        event: MotionEvent,
-        index: Int,
-        geometry: VideoGeometry,
-        width: Int,
-        height: Int
-    ): Position? = geometry.position(event.getX(index), event.getY(index), width, height)
-
-    private fun snapshot(phase: (Int) -> String): List<TouchContact> =
-        contacts.map { (id, point) -> TouchContact(id, point.x, point.y, phase(id)) }
-
-    private companion object {
-        const val MAX_CONTACTS = 10
+        if (input.touch(snapshot)) contacts = next else contacts.clear()
+        if (contacts.isEmpty()) epoch = null
     }
 }

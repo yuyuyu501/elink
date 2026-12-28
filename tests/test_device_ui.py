@@ -9,7 +9,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from backend.platform import Platform, PlatformInfo
-from frontend.desktop import icons
+from frontend.desktop import icons, startup
 from frontend.desktop.connection import DesktopConnection, saved_picture
 from frontend.desktop.discovery import DiscoveryService
 from frontend.desktop.service import HostSettings, SessionService, ViewerSettings
@@ -347,6 +347,50 @@ class DevicePageTests(unittest.TestCase):
         self.assertIn("桌面连接：设备离线", informative_text.call_args.args[0])
 
 
+class DesktopStartupTests(unittest.TestCase):
+    def test_only_the_lock_owner_can_initialize_the_id_and_invalid_data_stops_startup(self):
+        from PySide6.QtGui import QSurfaceFormat
+
+        from frontend.desktop import app
+
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        path = root / "config" / "device_id.txt"
+        with (
+            patch.dict(os.environ, ELINK_DATA_DIR=str(root)),
+            patch.object(sys, "excepthook"),
+            patch.object(app, "_configure_logging"),
+            patch.object(app, "apply_theme"),
+            patch.object(QSurfaceFormat, "setDefaultFormat"),
+            patch.object(app, "QApplication") as qt,
+            patch.object(app, "MainWindow") as window,
+            patch.object(app, "QMessageBox") as message,
+            patch.object(app, "save_error", lambda *args, **kwargs: None),
+            patch.object(app.logger, "exception"),
+            patch("frontend.desktop.discovery._machine_id", return_value="a" * 16) as generate,
+        ):
+            qt.return_value.exec.return_value = 0
+            lock = app.QLockFile(str(root / "elink-desktop.lock"))
+            self.assertTrue(lock.tryLock(0))
+            try:
+                self.assertEqual(app.main(["elink"]), 1)
+                self.assertFalse(path.exists())
+                generate.assert_not_called()
+                window.assert_not_called()
+            finally:
+                lock.unlock()
+            self.assertEqual(app.main(["elink"]), 0)
+            window.assert_called_once_with(root, instance_id="a" * 16)
+            self.assertEqual(path.read_text(encoding="ascii").strip(), "a" * 16)
+            window.reset_mock()
+            path.write_bytes(b"invalid")
+            self.assertEqual(app.main(["elink"]), 1)
+            message.critical.assert_called_once()
+            self.assertIn("设备 ID", message.critical.call_args.args[2])
+            window.assert_not_called()
+            generate.assert_called_once_with()
+            self.assertEqual(path.read_bytes(), b"invalid")
+
+
 class WindowConnectionTests(unittest.TestCase):
     def incoming(self, control=True):
         conn = self.window.connection
@@ -587,6 +631,7 @@ class WindowConnectionTests(unittest.TestCase):
         self.save_settings = self.mocks.enter_context(
             patch("frontend.desktop.ui.window.user_settings.save", return_value=True)
         )
+        self.apply_ui_settings = MainWindow._apply_ui_settings
         self.mocks.enter_context(patch.object(MainWindow, "_apply_ui_settings"))
         self.mocks.enter_context(patch.object(SessionService, "displays", return_value=[]))
         self.peers = self.mocks.enter_context(
@@ -603,6 +648,214 @@ class WindowConnectionTests(unittest.TestCase):
         self.window.close()
         self.window.deleteLater()
         APP.processEvents()
+
+    def test_notice_is_a_dismissible_overlay_and_does_not_move_the_page(self):
+        window = self.window
+        window.show()
+        APP.processEvents()
+        bar = window.notice_bar
+        parent = bar.parentWidget()
+        self.assertEqual(parent.layout().indexOf(bar), -1)
+        for width in (1100, 1330):
+            window.resize(width, 745)
+            APP.processEvents()
+            before = window.stack.geometry()
+            bar.show_message("设置未保存，正在使用之前的设置。" * 8, "error", source="save")
+            APP.processEvents()
+            self.assertTrue(bar.isVisible())
+            self.assertTrue(parent.rect().contains(bar.geometry()))
+            self.assertTrue(bar.isAncestorOf(parent.childAt(bar.geometry().center())))
+            self.assertEqual(before, window.stack.geometry())
+            bar.show_message("第二次故障", source="audio")
+            QTest.mouseClick(bar.close_button, Qt.MouseButton.LeftButton)
+            self.assertEqual(bar._message, "第二次故障")
+            QTest.mouseClick(bar.close_button, Qt.MouseButton.LeftButton)
+            bar.show_message("第二次故障", source="audio")
+            self.assertFalse(bar.isVisible())
+            bar.resolve("audio")
+            bar.resolve("save")
+            APP.processEvents()
+            self.assertEqual(before, window.stack.geometry())
+
+    def test_stream_notice_stays_local_and_does_not_change_preview_geometry(self):
+        self.window._session_connected(ViewerSettings(control_enabled=True))
+        stream = self.window._stream_window
+        for full in (False, True):
+            if full:
+                stream.showFullScreen()
+            APP.processEvents()
+            before = stream.preview.geometry()
+            self.window.log("测试触控中断", "warn")
+            APP.processEvents()
+            self.assertTrue(stream.notice.isVisible())
+            self.assertNotEqual(self.window.notice_bar._message, "测试触控中断")
+            button = stream.notice.close_button
+            self.assertIs(stream.childAt(button.mapTo(stream, button.rect().center())), button)
+            with patch.object(stream.preview, "_send") as send:
+                QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+                send.assert_not_called()
+            self.assertFalse(stream.notice.isVisible())
+            self.assertEqual(before, stream.preview.geometry())
+
+    def test_failed_settings_save_follows_the_visible_window_and_resolves_on_success(self):
+        window = self.window
+        window._session_connected(ViewerSettings())
+        APP.processEvents()
+        stream = window._stream_window
+        self.save_settings.return_value = False
+        window._save_picture_preference()
+        self.assertTrue(stream.notice.isVisible())
+        self.assertEqual(stream.notice._message, "画面设置保存失败")
+        self.assertTrue(window.notice_bar.isHidden())
+        window._close_stream_window()
+        self.assertEqual(window.notice_bar._message, "画面设置保存失败")
+        self.assertFalse(window.notice_bar.isHidden())
+        self.save_settings.return_value = True
+        window._persist_ui()
+        self.assertTrue(window.notice_bar.isHidden())
+
+    def test_capture_failure_is_not_repeated_in_the_menu(self):
+        window = self.window
+        window._session_connected(ViewerSettings())
+        APP.processEvents()
+        stream = window._stream_window
+        connection = window.connection
+        connection.capture_error = "测试采集失败"
+        connection.capture_changed.emit()
+        with patch("frontend.desktop.ui.window.save_error"):
+            connection.error.emit(connection.capture_error)
+        self.assertEqual(stream.notice._message, connection.capture_error)
+        self.assertFalse(any("失败" in a.text() for a in stream.capture_menu.actions()))
+
+    def test_discovery_issue_is_not_guessed_or_cleared_by_status_text(self):
+        window = self.window
+        bar = window.notice_bar
+        window.discovery.status_changed.emit("不可用")
+        self.assertTrue(bar.isHidden())
+        window.discovery._report_issue("UDP bind failed")
+        window.discovery.status_changed.emit("仍有可用的网络地址")
+        self.assertFalse(bar.isHidden())
+        self.assertEqual(bar._message, "UDP bind failed")
+        bar.dismiss()
+        window.discovery._report_issue("UDP bind failed")
+        self.assertTrue(bar.isHidden())
+        window.discovery._report_issue("")
+        window.discovery._report_issue("UDP bind failed")
+        self.assertFalse(bar.isHidden())
+        window.discovery._report_issue("")
+        self.assertTrue(bar.isHidden())
+
+    def test_error_detail_is_only_shown_in_overlay(self):
+        with patch("frontend.desktop.ui.window.save_error"):
+            self.window._on_state("error", "测试错误详情" * 20)
+        self.assertEqual(self.window.status_label.text(), "出错")
+        self.assertEqual(self.window.notice_bar._message, "测试错误详情" * 20)
+
+    def test_update_error_does_not_become_an_inline_progress_message(self):
+        self.window._update_finished(None, "更新服务暂不可用")
+        self.assertEqual(self.window.settings_page.update_status.text(), "")
+        self.assertEqual(self.window.notice_bar._message, "更新服务暂不可用")
+
+    def test_startup_toggle_and_restart_follow_registry_not_requested_state(self):
+        window = self.window
+        toggle = window.settings_page.startup_row.toggle
+        reg = MagicMock(KEY_QUERY_VALUE=1, KEY_SET_VALUE=2, REG_SZ=1)
+        reg.QueryValueEx.return_value = (startup.startup_command(), reg.REG_SZ)
+
+        def delete(*_):
+            reg.QueryValueEx.side_effect = FileNotFoundError
+
+        reg.DeleteValue.side_effect = delete
+        with (
+            patch.object(startup, "supports_startup", return_value=True),
+            patch.object(startup, "_winreg", return_value=reg),
+            patch.object(window.connection, "start"),
+            patch.object(window.discovery, "start"),
+            patch.object(window, "_setup_tray"),
+        ):
+            self.apply_ui_settings(window)
+            self.assertTrue(toggle.isChecked())
+            self.save_settings.reset_mock()
+            toggle.click()
+            reg.DeleteValue.assert_called_once()
+            self.assertFalse(toggle.isChecked())
+            self.assertFalse(window.notice_bar._message)
+            self.save_settings.assert_called_once()
+            self.assertFalse(self.save_settings.call_args.args[2].start_on_login)
+            window.ui_settings.start_on_login = True
+            self.apply_ui_settings(window)
+            self.assertFalse(toggle.isChecked())
+            self.assertFalse(window.ui_settings.start_on_login)
+            reg.SetValueEx.assert_not_called()
+            reg.DeleteValue.assert_called_once()
+
+            def write(*_):
+                reg.QueryValueEx.side_effect = None
+
+            reg.SetValueEx.side_effect = write
+            toggle.click()
+            reg.SetValueEx.assert_called_once()
+            self.assertTrue(toggle.isChecked() and window.ui_settings.start_on_login)
+            reg.DeleteValue.side_effect = PermissionError
+            toggle.click()
+            self.assertTrue(toggle.isChecked() and window.ui_settings.start_on_login)
+            self.assertIn("权限", window.notice_bar._message)
+            self.assertEqual(reg.DeleteValue.call_count, 2)
+
+    def test_startup_failure_uses_readback_or_keeps_last_confirmed_value(self):
+        window = self.window
+        page = window.settings_page
+        page.set_startup_available(True)
+        toggle = page.startup_row.toggle
+        self.enterContext(patch.object(startup, "supports_startup", return_value=True))
+        for actual in (True, False, None):
+            with self.subTest(actual=actual):
+                page.set_startup_state(True)
+                window.ui_settings.start_on_login = True
+                self.save_settings.reset_mock()
+                result = startup.StartupResult(actual, "未能确认启动项")
+                with patch.object(startup, "set_enabled", return_value=result) as change:
+                    toggle.click()
+                    change.assert_called_once_with(False)
+                self.assertEqual(window.notice_bar._message, result.error)
+                self.assertEqual(toggle.isChecked(), actual is not False)
+                self.assertEqual(window.ui_settings.start_on_login, toggle.isChecked())
+                if actual is None:
+                    self.save_settings.assert_not_called()
+                else:
+                    self.save_settings.assert_called_once()
+
+    def test_unknown_startup_at_launch_preserves_preference_and_warns(self):
+        window = self.window
+        window.ui_settings.start_on_login = True
+        with (
+            patch.object(startup, "supports_startup", return_value=True),
+            patch.object(
+                startup, "read_state", return_value=startup.StartupResult(None, "读取失败")
+            ),
+            patch.object(window.connection, "start"),
+            patch.object(window.discovery, "start"),
+            patch.object(window, "_setup_tray"),
+        ):
+            self.apply_ui_settings(window)
+        self.assertTrue(window.settings_page.startup_row.toggle.isChecked())
+        self.assertTrue(self.save_settings.call_args.args[2].start_on_login)
+        self.assertEqual(window.notice_bar._message, "读取失败")
+
+    def test_injected_identity_is_used_for_discovery_and_session_without_writing(self):
+        path = self.window.root / "config" / "device_id.txt"
+        self.assertFalse(path.exists())
+        identity = "d" * 32
+        with patch("frontend.desktop.discovery._machine_id", side_effect=AssertionError):
+            window = MainWindow(self.window.root, auto_refresh=False, instance_id=identity)
+        try:
+            self.assertEqual(window.discovery._payload("announce")["id"], identity)
+            self.assertEqual(window.connection.identity, identity)
+            self.assertFalse(path.exists())
+        finally:
+            window._exit_requested = True
+            window.close()
+            window.deleteLater()
 
     def test_sidebar_opens_local_info_and_persists_rename(self):
         local = self.window.findChild(ClickableCard, "deviceCard")
@@ -1112,6 +1365,18 @@ class WindowConnectionTests(unittest.TestCase):
             "codec": "hevc",
             "state": "available",
         }
+        self.window.service.codec_capabilities["decoders"]["av1_pyav"] = {
+            "codec": "av1",
+            "state": "available",
+        }
+        dialog = PictureDialog(picture, connection=connection)
+        dialog.codec.setCurrentIndex(dialog.codec.findData("av1"))
+        decoder = dialog.codec_implementations["decoder"]
+        self.assertEqual(
+            [decoder.itemText(i) for i in range(decoder.count())], ["自动", "软件 · av1"]
+        )
+        dialog.close()
+        dialog.deleteLater()
         stream.load_picture(picture, connection)
         self.assertEqual(
             [action.text() for action in stream.codec_impl_menu.actions()], ["编码器", "解码器"]
@@ -1125,6 +1390,7 @@ class WindowConnectionTests(unittest.TestCase):
             }
             self.assertEqual(set(actions["encoder"]), {"auto", encoder})
             self.assertEqual(set(actions["decoder"]), {"auto", codec})
+            self.assertEqual(len(stream.codec_impl_groups["decoder"].actions()), 2)
             with patch.object(connection, "configure") as configure:
                 actions["encoder"][encoder].trigger()
                 configure.assert_called_once_with(

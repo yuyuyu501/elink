@@ -37,5 +37,5 @@ Windows 安装包由 [Inno Setup](https://jrsoftware.org/) 生成；安装器本
 
 ## Android WebRTC
 
-Android 原生客户端使用 `io.github.webrtc-sdk:android:125.6422.07`（BSD 3-Clause），
+Android 原生客户端使用 `io.github.webrtc-sdk:android:137.7151.05`（BSD 3-Clause），
 提供 WebRTC 视频接收、渲染及数据通道。依赖由 Gradle 引入，不包含在桌面安装包中。

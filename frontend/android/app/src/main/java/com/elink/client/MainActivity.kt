@@ -42,14 +42,18 @@ class MainActivity : ComponentActivity() {
                 onSurfaceVariant = Color(0xFF63718A), outlineVariant = Color(0xFFE2E8F1),
                 primaryContainer = Color(0xFFEAF1FF), onPrimaryContainer = Color(0xFF184EC3)
             )) {
-                Devices(id)
+                val notices = remember { NoticeQueue() }
+                Box(Modifier.fillMaxSize()) {
+                    Devices(id, notices)
+                    NoticeOverlay(notices)
+                }
             }
         }
     }
 }
 
 @Composable
-private fun Devices(local: String) {
+private fun Devices(local: String, notices: NoticeQueue) {
     var session by remember { mutableStateOf<RemoteSession?>(null) }
     var status by remember { mutableStateOf("") }
     val activity = LocalContext.current as MainActivity
@@ -71,6 +75,9 @@ private fun Devices(local: String) {
     var downloadPercent by remember { mutableStateOf<Int?>(null) }
     val scope = rememberCoroutineScope()
 
+    LaunchedEffect(session, discoveryError) {
+        notices.report(NoticeSource.DISCOVERY, discoveryError.takeIf { session == null })
+    }
     LaunchedEffect(lifecycle, refresh) {
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             peers = emptyList()
@@ -94,9 +101,10 @@ private fun Devices(local: String) {
     LaunchedEffect(lifecycle, pending) {
         val peer = pending ?: return@LaunchedEffect
         lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            val result = try {
+            notices.report(NoticeSource.VERIFY, null)
+            val error = try {
                 SessionClient(local).verify(peer)
-                "信令握手成功"
+                null
             } catch (_: TimeoutCancellationException) {
                 "连接验证超时"
             } catch (e: CancellationException) {
@@ -116,7 +124,8 @@ private fun Devices(local: String) {
             }
             ensureActive()
             if (pending == peer) {
-                status = "${peer.name}：$result"
+                if (error == null) status = "${peer.name}：信令握手成功"
+                else notices.report(NoticeSource.VERIFY, "${peer.name}：$error")
                 pending = null
             }
         }
@@ -129,6 +138,7 @@ private fun Devices(local: String) {
     BackHandler(!onSettings && selectedId != null) { selectedId = null }
     fun checkUpdate() {
         if (checkingUpdate) return
+        notices.report(NoticeSource.UPDATE, null)
         checkingUpdate = true
         updateMessage = "正在检查更新…"
         updateJob = scope.launch {
@@ -139,7 +149,8 @@ private fun Devices(local: String) {
                 updateMessage = "已取消更新"
                 throw e
             } catch (e: Exception) {
-                updateMessage = e.message ?: "检查更新失败"
+                updateMessage = ""
+                notices.report(NoticeSource.UPDATE, e.message ?: "检查更新失败")
             } finally {
                 checkingUpdate = false
             }
@@ -169,7 +180,7 @@ private fun Devices(local: String) {
                     updateMessage, ::checkUpdate, onCancel = { updateJob?.cancel() })
             } else {
                 DevicesScreen(
-                    peers, devicesScroll, selectedId, pending, status, discoveryError,
+                    peers, devicesScroll, selectedId, pending, status,
                     onSelect = { selectedId = it },
                     onRefresh = { refresh++; status = "" },
                     onVerify = { status = ""; pending = it },
@@ -178,7 +189,9 @@ private fun Devices(local: String) {
                         if (pending == null && session == null && peer.connectionError == null) {
                             status = ""
                             selectedId = null
-                            session = RemoteSession(activity, local, peer, control) { result ->
+                            notices.report(NoticeSource.CONNECTION, null)
+                            notices.report(NoticeSource.VERIFY, null)
+                            session = RemoteSession(activity, local, peer, control, notices) { result ->
                                 status = result
                                 session = null
                             }
@@ -212,7 +225,8 @@ private fun Devices(local: String) {
                             updateMessage = "已取消更新"
                             throw e
                         } catch (e: Exception) {
-                            updateMessage = e.message ?: "安装更新失败"
+                            updateMessage = ""
+                            notices.report(NoticeSource.UPDATE, e.message ?: "安装更新失败")
                         } finally {
                             checkingUpdate = false
                             downloadPercent = null

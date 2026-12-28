@@ -10,6 +10,7 @@ class WasapiPlayback:
     def __init__(self, sample_rate=48000, channels=2, **_):
         self.sample_rate, self.channels = sample_rate, channels
         self.muted = False
+        self.rendered_samples = 0
         self.volume = 1.0
         self._stream = None
         self._queue = deque(maxlen=4)
@@ -59,12 +60,15 @@ class WasapiPlayback:
                         output[at : at + count] *= volume
                 self._pending = self._pending[count:]
                 at += count
+                self.rendered_samples += count
 
     def close(self):
         if self._stream is not None:
-            self._stream.stop()
-            self._stream.close()
-            self._stream = None
+            stream, self._stream = self._stream, None
+            try:
+                stream.stop()
+            finally:
+                stream.close()
         with self._lock:
             self._queue.clear()
             self._pending = None

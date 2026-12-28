@@ -12,6 +12,20 @@ class WireTest {
     private val session = fixtures.getValue("session").jsonObject
     private fun line(name: String) = (session.getValue(name).toString() + "\n").encodeToByteArray()
 
+    @Test fun videoExtensionIsBooleanAndCannotBeAddedToOtherCommands() {
+        fun read(m: JsonObject) = Wire.read((m.toString() + "\n").byteInputStream())
+        for (key in listOf("video_request", "video_capabilities", "video_ready", "video_applied", "video_restore", "video_rollback")) {
+            val m = sample(key)
+            assertEquals(m, read(m))
+            for (bad in listOf(JsonPrimitive("true"), JsonPrimitive(1), JsonNull)) {
+                assertThrows(RuntimeException::class.java) { read(JsonObject(m + ("mobile_video_v1" to bad))) }
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            read(JsonObject(sample("video_change") + ("mobile_video_v1" to JsonPrimitive(true))))
+        }
+    }
+
     @Test fun onlyLegacyRequestsCarryPairingState() {
         for (key in listOf("request", "watch")) {
             assertFalse("pinned" in sample(key))

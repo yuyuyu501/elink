@@ -154,7 +154,6 @@ VIDEO_ENCODERS: dict[str, str] = {
 }
 
 VIDEO_DECODERS: dict[str, str] = {
-    "av1_pyav": "av1",
     "h264": "h264",
     "h264_cuvid": "h264",
     "h264_amf": "h264",
@@ -309,6 +308,7 @@ def _device_signature():
 
 
 def codec_label(name: str) -> str:
+    name = decoder_name(name)
     vendor = next(
         (
             label
@@ -329,26 +329,39 @@ def codec_label(name: str) -> str:
 
 
 CODEC_DEVICE_KEYS = ("encoder_device", "decoder_device")
+_LEGACY_SOFTWARE_DECODERS = ("h264_pyav", "hevc_pyav", "av1_pyav")
 
 
 def decoder_name(name):
-    return name.removesuffix("_pyav") if name in ("h264_pyav", "hevc_pyav") else name
+    return name.removesuffix("_pyav") if name in _LEGACY_SOFTWARE_DECODERS else name
 
 
-def codec_options(values: dict) -> dict:
+# WebRTC may use its own software decoder. These names must never enter the
+# desktop FFmpeg registry, local preferences, or legacy negotiations.
+MOBILE_DECODERS = {
+    f"{codec}_{path}": codec
+    for codec in ("h264", "hevc", "av1")
+    for path in ("mediacodec", "webrtc")
+}
+
+
+def codec_options(values: dict, *, mobile_video: bool = False) -> dict:
     """Validate the public identifiers without accepting command-line fragments."""
     if not isinstance(values, dict):
         raise ValueError("编解码设置格式无效")
     result = {key: values.get(key, "auto") for key in ("codec", "encoder", "decoder")}
+    decoders = MOBILE_DECODERS if mobile_video else VIDEO_DECODERS
+    if not isinstance(result["decoder"], str):
+        raise ValueError("解码器名称无效")
     result["decoder"] = decoder_name(result["decoder"])
     for key, allowed in (
         ("codec", {"auto", "h264", "hevc", "av1"}),
         ("encoder", {"auto", *VIDEO_ENCODERS}),
-        ("decoder", {"auto", *VIDEO_DECODERS}),
+        ("decoder", {"auto", *decoders}),
     ):
         if not isinstance(result[key], str) or result[key] not in allowed:
             raise ValueError(f"无效编解码选项：{key}")
-    for key, mapping in (("encoder", VIDEO_ENCODERS), ("decoder", VIDEO_DECODERS)):
+    for key, mapping in (("encoder", VIDEO_ENCODERS), ("decoder", decoders)):
         if (
             result["codec"] != "auto"
             and result[key] != "auto"
@@ -364,23 +377,31 @@ def codec_options(values: dict) -> dict:
     return result
 
 
-def checked_capabilities(value: dict) -> dict:
+def checked_capabilities(value: dict, *, mobile_video: bool = False) -> dict:
+    decoders = MOBILE_DECODERS if mobile_video else VIDEO_DECODERS
+    if mobile_video and (not isinstance(value, dict) or set(value) != {"decoders"}):
+        raise ValueError("移动会话只接受解码能力")
     if not isinstance(value, dict) or set(value) - {"encoders", "decoders"}:
         raise ValueError("能力信息无效")
     result = {}
-    for kind, mapping in (("encoders", VIDEO_ENCODERS), ("decoders", VIDEO_DECODERS)):
+    for kind, mapping in (("encoders", VIDEO_ENCODERS), ("decoders", decoders)):
         items = value.get(kind, {})
         if not isinstance(items, dict) or len(items) > len(mapping) + (
-            5 if kind == "decoders" else 0
+            6 if kind == "decoders" and not mobile_video else 0
         ):
             raise ValueError("能力信息过长")
         result[kind] = {}
         for name, item in items.items():
-            if kind == "decoders" and name in {
-                "h264_pyav_d3d11va",
-                "hevc_pyav_d3d11va",
-                "av1_pyav_d3d11va",
-            }:
+            if (
+                not mobile_video
+                and kind == "decoders"
+                and name
+                in {
+                    "h264_pyav_d3d11va",
+                    "hevc_pyav_d3d11va",
+                    "av1_pyav_d3d11va",
+                }
+            ):
                 continue
             if kind == "decoders":
                 name = decoder_name(name)
@@ -411,21 +432,27 @@ def public_capabilities(snapshot: dict) -> dict:
 def available_implementations(capabilities: dict | None, kind: str, codec: str) -> list[str]:
     if capabilities is None:
         return []
-    return sorted(
-        name
+    names = {
+        decoder_name(name) if kind == "decoders" else name
         for name, item in capabilities.get(kind, {}).items()
         if item["codec"] == codec and item.get("state") == "available"
-    )
+    }
+    return sorted(names)
 
 
 def _decoder_uses_gpu(name: str) -> bool:
     return name.endswith(("_cuvid", "_amf", "_qsv", "_vaapi", "_mediacodec"))
 
 
-def compatible_choices(remote: dict, local: dict, preference: dict) -> list[dict]:
-    options = codec_options(preference)
+def compatible_choices(
+    remote: dict, local: dict, preference: dict, *, mobile_video: bool = False
+) -> list[dict]:
+    options = codec_options(preference, mobile_video=mobile_video)
     encoders, decoders = remote.get("encoders", {}), local.get("decoders", {})
-    if "hevc_pyav" in decoders:
+    if mobile_video:
+        encoders = checked_capabilities({"encoders": encoders})["encoders"]
+        decoders = checked_capabilities({"decoders": decoders}, mobile_video=True)["decoders"]
+    if not mobile_video and any(alias in decoders for alias in _LEGACY_SOFTWARE_DECODERS):
         decoders = checked_capabilities({"decoders": decoders})["decoders"]
     encoder_device, decoder_device = (options.get(key, "auto") for key in CODEC_DEVICE_KEYS)
     result = []
@@ -543,7 +570,14 @@ def verify_backend(
                 if len(packets) != count or not packets[0].keyframe:
                     raise RuntimeError("编码未输出完整有效帧")
                 if on_demand_keyframes:
-                    _verify_on_demand_frames(adapter.stream, packets, request * step)
+                    _verify_on_demand_frames(
+                        adapter.stream,
+                        packets,
+                        request * step,
+                        mobile_video=getattr(
+                            getattr(adapter, "config", None), "mobile_video", False
+                        ),
+                    )
             else:
                 frames = []
                 adapter.output_callback = frames.append
@@ -594,7 +628,9 @@ def verify_backend(
     return errors[0][:1500] if errors else None
 
 
-def _verify_on_demand_frames(stream, packets, requested_pts):
+def _verify_on_demand_frames(stream, packets, requested_pts, *, mobile_video=False):
+    from backend.media.frame import PixelFormat
+
     from .inprocess import InprocessDecoder
 
     recovery = RecoveryPoint()
@@ -613,6 +649,10 @@ def _verify_on_demand_frames(stream, packets, requested_pts):
             frames = decoder.decode(point) + decoder.flush()
             if not any((f.width, f.height) == (stream.width, stream.height) for f in frames):
                 raise RuntimeError("关键帧无法独立解码")
+            if mobile_video and any(
+                f.pixel_format not in (PixelFormat.YUV420P, PixelFormat.NV12) for f in frames
+            ):
+                raise RuntimeError("移动视频仅接受 8 位 4:2:0 画面")
         finally:
             decoder.close()
         recovered_pts.append(packet.pts)

@@ -2,27 +2,28 @@ package com.elink.client
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.media.AudioManager
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.layout
-import androidx.compose.ui.unit.Constraints
-import kotlin.math.max
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -31,6 +32,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlin.math.max
 
 @Composable
 internal fun RemoteScreen(session: RemoteSession) {
@@ -43,12 +45,21 @@ internal fun RemoteScreen(session: RemoteSession) {
     var preferred by remember(session) { mutableStateOf(prefs.mode) }
     val fallback = preferred == InputMode.TABLET_TOUCH && !session.touchAvailable
     val inputMode = if (fallback) InputMode.SCREEN_TOUCH else preferred
+    LaunchedEffect(session.controlling, preferred, session.touchAvailable) {
+        session.showTouchStatus(preferred)
+    }
     var orientation by remember(session) { mutableIntStateOf(prefs.orientation) }
     val adjusting = controls.layer == ControlLayer.ZOOM
     var fill by remember { mutableStateOf(false) }
     var viewport by remember(session.video, orientation) { mutableStateOf(Viewport()) }
     val bars = remember(activity) { WindowCompat.getInsetsController(activity.window, activity.window.decorView) }
-    val typing = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    // Keep the local editor mounted through the IME hide animation, including after Save.
+    var localIme by remember { mutableStateOf(false) }
+    LaunchedEffect(controls.naming, imeVisible) {
+        if (controls.naming) localIme = true else if (!imeVisible) localIme = false
+    }
+    val typing = imeVisible && !controls.naming && !localIme
     DisposableEffect(session) {
         val window = activity.window
         val oldBehavior = bars.systemBarsBehavior
@@ -56,6 +67,8 @@ internal fun RemoteScreen(session: RemoteSession) {
         bars.isAppearanceLightStatusBars = false
         bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         val oldOrientation = activity.requestedOrientation
+        val oldVolumeStream = activity.volumeControlStream
+        activity.volumeControlStream = AudioManager.STREAM_MUSIC
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -78,6 +91,7 @@ internal fun RemoteScreen(session: RemoteSession) {
             session.dispose()
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             activity.requestedOrientation = oldOrientation
+            activity.volumeControlStream = oldVolumeStream
             bars.systemBarsBehavior = oldBehavior
             bars.isAppearanceLightStatusBars = oldStatusIcons
             bars.show(WindowInsetsCompat.Type.systemBars())
@@ -92,8 +106,8 @@ internal fun RemoteScreen(session: RemoteSession) {
     }
     // Reapply after rotation, focus return or IME dismissal without fighting a transient swipe.
     val focused = LocalWindowInfo.current.isWindowFocused
-    LaunchedEffect(focused, LocalConfiguration.current.orientation, typing) {
-        if (focused && !typing) bars.hide(WindowInsetsCompat.Type.systemBars())
+    LaunchedEffect(focused, LocalConfiguration.current.orientation, imeVisible) {
+        if (focused && !imeVisible) bars.hide(WindowInsetsCompat.Type.systemBars())
     }
     LaunchedEffect(session.controlling) {
         if (!session.controlling) {
@@ -101,14 +115,72 @@ internal fun RemoteScreen(session: RemoteSession) {
             if (controls.panelOpen && controls.page == ControlPage.INPUT) controls.show(ControlPage.PICTURE)
         }
     }
-    BackHandler {
-        controls.back(typing, { canvas?.hideKeyboard() }, session::disconnect)
+    // Window metrics do not shrink when the IME opens. The video rect below still respects insets.
+    val config = LocalConfiguration.current
+    val windowSize = remember(config.screenWidthDp, config.screenHeightDp, config.orientation) {
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val bounds = activity.windowManager.currentWindowMetrics.bounds
+            bounds.width() to bounds.height()
+        } else config.screenWidthDp to config.screenHeightDp
     }
-    Box(Modifier.fillMaxSize().background(Color(0xff0b101b)).safeDrawingPadding().imePadding()) {
+    val docked = useKeypad(windowSize.first, windowSize.second, session.video.takeIf { session.hasVideoSize }, session.showing)
+    val homePage = if (session.controlling) ControlPage.INPUT else null
+    var dockPage by remember(session) { mutableStateOf(homePage) }
+    // Keep Picture open across media restarts. Never keep an input page after losing control.
+    LaunchedEffect(docked, homePage) {
+        if (dockPage == null || dockPage == ControlPage.INPUT) dockPage = homePage
+    }
+    LaunchedEffect(docked, windowSize, session.video) {
+        canvas?.cancelInput()
+        if (docked && controls.panelOpen) controls.close()
+        canvas?.requestFocus()
+    }
+    BackHandler {
+        if (docked && !adjusting && !typing && dockPage != homePage) {
+            canvas?.cancelInput(); dockPage = homePage; canvas?.requestFocus()
+        } else controls.back(typing, { canvas?.hideKeyboard() }, session::disconnect)
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().background(Color(0xff0b101b)).safeDrawingPadding().imePadding()) {
+        val density = LocalDensity.current
+        val heightPx = constraints.maxHeight
+        val dockPx = dockHeightPx(heightPx, with(density) { 48.dp.roundToPx() }, dockPage, docked, typing, adjusting)
+        val videoHeight = with(density) { (heightPx - dockPx).toDp() }
+        val pageContent: @Composable (ControlPage, Dp?) -> Unit = { page, inputHeight ->
+            when (page) {
+                ControlPage.PICTURE -> PicturePage(session)
+                ControlPage.DISPLAY -> {
+                    val fit = when {
+                        fill -> "填充窗口"
+                        viewport != Viewport() -> "自定义缩放"
+                        else -> "适应窗口"
+                    }
+                    ChoiceRow("画面比例", fit, listOf("适应窗口", "填充窗口"), { it }) {
+                        fill = it == "填充窗口"
+                        viewport = Viewport()
+                    }
+                    TextButton({ fill = false; controls.zoom() }, Modifier.padding(horizontal = 6.dp)) {
+                        Text("缩放平移")
+                    }
+                    OrientationRow(orientation) { orientation = it; prefs.orientation = it }
+                }
+                ControlPage.INPUT -> InputPage(session, controls, inputMode, inputHeight,
+                    onMode = { preferred = it; prefs.mode = it },
+                    onKeyboard = {
+                        if (session.textAllowed) {
+                            if (docked) canvas?.showKeyboard() else {
+                                keyboardRequested = true
+                                controls.close()
+                            }
+                        }
+                    }
+                )
+                ControlPage.SOUND -> SoundPage(session, controls)
+            }
+        }
         session.renderer?.let { renderer ->
             key(renderer) {
                 val aspect = session.video.aspect
-                Box(Modifier.fillMaxSize().clipToBounds()) {
+                Box(Modifier.fillMaxWidth().height(videoHeight).clipToBounds()) {
                     Box(Modifier.layout { measurable, constraints ->
                         val w = constraints.maxWidth
                         val h = constraints.maxHeight
@@ -118,7 +190,9 @@ internal fun RemoteScreen(session: RemoteSession) {
                         val child = measurable.measure(Constraints.fixed(rect.width, rect.height))
                         layout(w,h) { child.place(rect.left, rect.top) }
                     }) {
-                        AndroidView(factory = { renderer }, modifier = Modifier.fillMaxSize())
+                        // The output owns both render paths; keep one viewport and touch transform during a handover.
+                        AndroidView(factory = { renderer }, modifier = Modifier.fillMaxSize(),
+                            onRelease = { if (session.renderer !== it) it.close() })
                         if (controls.canvasEnabled(session.controlling)) {
                             AndroidView(
                                 factory = { context ->
@@ -156,6 +230,7 @@ internal fun RemoteScreen(session: RemoteSession) {
                 Text(session.peer.name, color = Color.White, style = MaterialTheme.typography.titleLarge)
                 Text(session.status, color = Color(0xffb4c7e9))
                 CircularProgressIndicator()
+                if (session.canRevoke) TextButton(session::watchOnly) { Text("退出控制", color = Color.White) }
                 TextButton(session::disconnect) { Text("取消连接", color = Color.White) }
             }
         } else if (adjusting) {
@@ -166,37 +241,24 @@ internal fun RemoteScreen(session: RemoteSession) {
                     TextButton(controls::close) { Text("完成缩放", color = Color.White) }
                 }
             }
-        } else if (controls.panelOpen) {
-            RemotePanel(session, controls) { page ->
-                when (page) {
-                    ControlPage.PICTURE -> PicturePage(session)
-                    ControlPage.DISPLAY -> {
-                        val fit = when {
-                            fill -> "填充窗口"
-                            viewport != Viewport() -> "自定义缩放"
-                            else -> "适应窗口"
+        } else if (docked) {
+            if (dockPx > 0) {
+                val pages = if (session.controlling) listOf(ControlPage.INPUT, ControlPage.PICTURE,
+                    ControlPage.DISPLAY, ControlPage.SOUND) else ControlPage.available(false)
+                Surface(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(with(density) { dockPx.toDp() })) {
+                    Column {
+                        key(windowSize, session.video) {
+                            ControlPages(session, pages, dockPage, true, { next ->
+                                canvas?.cancelInput()
+                                dockPage = if (!session.controlling && next == dockPage) null else next
+                                canvas?.requestFocus()
+                            }, pageContent)
                         }
-                        ChoiceRow("画面比例", fit, listOf("适应窗口", "填充窗口"), { it }) {
-                            fill = it == "填充窗口"
-                            viewport = Viewport()
-                        }
-                        TextButton({ fill = false; controls.zoom() }, Modifier.padding(horizontal = 6.dp)) {
-                            Text("缩放平移")
-                        }
-                        OrientationRow(orientation) { orientation = it; prefs.orientation = it }
                     }
-                    ControlPage.INPUT -> InputPage(session, controls, preferred, inputMode,
-                        onMode = { preferred = it; prefs.mode = it },
-                        onKeyboard = {
-                            if (session.textAllowed) {
-                                keyboardRequested = true
-                                controls.close()
-                            }
-                        }
-                    )
-                    ControlPage.SOUND -> SoundPage(session, controls)
                 }
             }
+        } else if (controls.panelOpen) {
+            key(windowSize, session.video) { RemotePanel(session, controls, pageContent) }
         } else {
             FloatingControl(prefs) {
                 canvas?.cancelInput()
@@ -210,7 +272,7 @@ internal fun RemoteScreen(session: RemoteSession) {
 
 @Composable
 private fun OrientationRow(value: Int, onChange: (Int) -> Unit) {
-    ChoiceRow("屏幕方向", value, listOf(0, 1, 2), { when (it) {
+    ChoiceRow("屏幕方向", value, remoteOrientations, { when (it) {
         1 -> "锁定横屏"
         2 -> "锁定竖屏"
         else -> "跟随系统"

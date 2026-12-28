@@ -122,8 +122,15 @@ class _QtRenderer:
         self.metrics = None
 
     def open(self) -> None:
-        self._worker = threading.Thread(target=self._loop, name="preview-prepare", daemon=True)
-        self._worker.start()
+        with self._condition:
+            if self._worker is not None and self._worker.is_alive():
+                raise RuntimeError("上一轮预览尚未结束")
+            self._closed = False
+            self._pending = None
+            self.frames = 0
+            self.prepare_ms = deque(maxlen=4096)
+            self._worker = threading.Thread(target=self._loop, name="preview-prepare", daemon=True)
+            self._worker.start()
 
     def render(self, frame: Frame) -> bool:
         self.frames += 1
@@ -337,6 +344,8 @@ class SessionService(QObject):
                 )
                 config = VideoEncodeConfig(
                     codec=selection["codec"],
+                    mobile_avc_level=picture.get("mobile_avc_level", 0),
+                    mobile_video=picture.get("mobile_video_v1", False),
                     encoder=selection["encoder"],
                     decoder=selection["decoder"],
                     ffmpeg_path=ffmpeg_path,
@@ -839,6 +848,11 @@ class SessionService(QObject):
     def actual_capture(self):
         return getattr(getattr(self._pipeline, "capture", None), "backend", "")
 
+    def confirm_mobile_video(self, revision: int, seq: int) -> None:
+        runtime = self._rtc_runtime
+        if runtime and self._host_live and self._host_live.mobile_video_revision:
+            runtime.mobile_confirmation = (revision, seq)
+
     def mobile_picture(self, picture: dict) -> dict:
         if not self._host_live or not self._host_live.mobile_session or not self._capture_region:
             raise ValueError("无法确定当前屏幕范围")
@@ -1176,6 +1190,9 @@ class SessionService(QObject):
         with self._input_lock:
             if not self._input_captured or channel is not self._control:
                 return False
+            if not self._viewer_can_control():
+                self.set_input_focus(False)
+                return False
             now = time.monotonic()
             if self._recovering:
                 if now >= self._recover_until:
@@ -1212,13 +1229,10 @@ class SessionService(QObject):
             if (
                 channel is not self._control
                 or not self._input_captured
-                or self._stop.is_set()
-                or channel.state != ChannelState.OPEN
-                or self._mode != "viewer"
                 or message.args["epoch"] != self._input_epoch
             ):
                 return
-            if not allowed or not self._viewer_live or not self._viewer_live.control_enabled:
+            if not allowed or not self._viewer_can_control():
                 self.set_input_focus(False)
                 return
             now = time.monotonic()
@@ -1279,20 +1293,29 @@ class SessionService(QObject):
                     args["retry"] = True
                 channel.send_command(ControlCommand("input_focus", args))
             except Exception as exc:
-                self.set_input_focus(False)
-                self._input_failure(exc)
-                self.input_available.emit(False)
+                self._input_send_failed(exc)
+
+    def _viewer_can_control(self) -> bool:
+        return (
+            self._mode == "viewer"
+            and self._viewer_live is not None
+            and self._viewer_live.control_enabled
+            and self._control is not None
+            and self._control.state == ChannelState.OPEN
+            and not self._expected_stop.is_set()
+            and not self._stop.is_set()
+        )
+
+    def _input_send_failed(self, exc: Exception) -> None:
+        # 结束本次接管，不重放失败的输入。通道仍可用时允许用户再次点击。
+        self.set_input_focus(False)
+        self._input_failure(exc)
+        self.input_available.emit(self._viewer_can_control())
 
     def set_input_focus(self, active: bool) -> bool:
         with self._input_lock:
             channel = self._control
-            if active and (
-                self._mode != "viewer"
-                or self._viewer_live is None
-                or not self._viewer_live.control_enabled
-                or channel is None
-                or channel.state != ChannelState.OPEN
-            ):
+            if active and not self._viewer_can_control():
                 return False
             if active == self._input_captured:
                 return True
@@ -1301,6 +1324,7 @@ class SessionService(QObject):
             self._reset_input_progress()
             self._recovering = False
             self._pending_position = None
+            self._motion_sender.latest = None
             self._input_captured = active
             self._input_epoch += 1
             if active:
@@ -1328,7 +1352,10 @@ class SessionService(QObject):
 
     def send_input(self, event: InputEvent) -> bool:
         with self._input_lock:
-            if not self._input_captured or self._control is None:
+            if not self._input_captured:
+                return False
+            if not self._viewer_can_control():
+                self.set_input_focus(False)
                 return False
             if event.event_type == EventType.MOUSE_MOVE:
                 self._received_moves += 1
@@ -1369,9 +1396,7 @@ class SessionService(QObject):
                 logger.warning(
                     "输入发送失败 epoch=%d 已发移动=%d", self._input_epoch, self._moves_sent
                 )
-                self._input_captured = False
-                self._input_failure(exc)
-                self.input_available.emit(False)
+                self._input_send_failed(exc)
                 return False
 
     def _input_failure(self, exc: Exception) -> None:
@@ -1400,7 +1425,10 @@ class SessionService(QObject):
             else:
                 from backend.input_injection.windows.send_input import SendInputInjector
 
-                self._injector = SendInputInjector(region=self._capture_region)
+                self._injector = SendInputInjector(
+                    region=self._capture_region,
+                    mobile_keys=bool(self._host_live and self._host_live.mobile_session),
+                )
             return True
         except Exception as exc:
             self._input_failure(exc)
@@ -1419,6 +1447,9 @@ class SessionService(QObject):
         success = self._injector.inject(event)
         if success:
             self._stats.injected_events += 1
+        elif event.event_type == EventType.TOUCH:
+            reason = getattr(self._injector, "touch_failure", "平板触控中断")
+            self._input_failure(RuntimeError(reason))
         return success
 
     def _release_remote_input(self) -> None:
@@ -1546,6 +1577,18 @@ class SessionService(QObject):
                 self._stats.extra["encoder"] = str(message.args.get("encoder", "--"))
                 if isinstance(message.args.get("video"), dict):
                     self._stats.extra["host_video"] = message.args["video"]
+                audio = message.args.get("audio")
+                if isinstance(audio, dict) and audio.get("state") in (
+                    "failed",
+                    "waiting",
+                    "active",
+                    "silent",
+                    "stalled",
+                ):
+                    previous = self._stats.extra.get("host_audio_state")
+                    state = self._stats.extra["host_audio_state"] = audio["state"]
+                    if state in ("failed", "stalled") and state != previous:
+                        self.log.emit("对端系统声音采集中断，继续显示画面", "warn")
                 self._stats.extra["host_sampled_at"] = time.monotonic()
                 rtt = message.args.get("rtt_ms")
                 if isinstance(rtt, (int, float)) and rtt >= 0:
@@ -1744,7 +1787,15 @@ def mobile_dimensions(width: int, height: int, region: tuple) -> tuple[int, int]
 
 
 def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, list]:
-    region = (0, 0, *portal_size) if portal_size else _display_region(settings.display_index)
+    # A receiver restart belongs to the existing share, even if Windows reordered displays.
+    if (
+        settings.mobile_session
+        and settings.mobile_video_revision
+        and settings.mobile_capture_region
+    ):
+        region = settings.mobile_capture_region
+    else:
+        region = (0, 0, *portal_size) if portal_size else _display_region(settings.display_index)
     config = AppConfig(mode="send")
     config.capture.backend = settings.capture_backend
     from .paths import data_dir
@@ -1754,7 +1805,10 @@ def _host_config(settings: HostSettings, portal_size=None) -> tuple[AppConfig, l
     config.capture.fps = settings.fps
     config.encode.encoder = settings.encoder
     config.encode.codec = settings.codec
-    config.encode.h264_baseline_31 = settings.mobile_session
+    config.encode.mobile_video = bool(settings.mobile_video_revision)
+    if settings.mobile_session and settings.codec == "h264":
+        config.encode.mobile_avc_level = settings.mobile_avc_level or 31
+        config.encode.h264_baseline_31 = config.encode.mobile_avc_level == 31
     config.encode.preset = (
         "ultrafast"
         if settings.transport != "file" and settings.preset == "veryfast"

@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 
 @Composable
@@ -29,7 +30,7 @@ internal fun GroupTitle(title: String) {
 @Composable
 internal fun <T> ChoiceRow(
     title: String, value: T, options: List<T>, label: (T) -> String,
-    enabled: Boolean = true, onSelect: (T) -> Unit
+    enabled: Boolean = true, disabledReason: (T) -> String? = { null }, onSelect: (T) -> Unit
 ) {
     var expanded by remember(title, enabled) { mutableStateOf(false) }
     BackHandler(expanded) { expanded = false }
@@ -37,18 +38,25 @@ internal fun <T> ChoiceRow(
         .heightIn(min = 58.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(title, Modifier.weight(1f))
-        Text(label(value), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        Text(label(value), Modifier.weight(1.3f), textAlign = TextAlign.End,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else .6f),
+            style = MaterialTheme.typography.bodyMedium)
         Icon(if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
             null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (expanded) Column(Modifier.selectableGroup().padding(bottom = 8.dp)) {
         for (option in options) {
-            Row(Modifier.fillMaxWidth().selectable(option == value, role = Role.RadioButton) {
+            val reason = disabledReason(option)
+            Row(Modifier.fillMaxWidth().selectable(option == value, enabled = reason == null, role = Role.RadioButton) {
                 expanded = false
                 if (option != value) onSelect(option)
             }.heightIn(min = 48.dp).padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(selected = option == value, onClick = null)
-                Text(label(option), Modifier.padding(start = 12.dp), style = MaterialTheme.typography.bodyMedium)
+                RadioButton(selected = option == value, enabled = reason == null, onClick = null)
+                Column(Modifier.weight(1f).padding(start = 12.dp, top = 6.dp, bottom = 6.dp)) {
+                    Text(label(option), style = MaterialTheme.typography.bodyMedium)
+                    if (reason != null) Text(reason, style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
     }
@@ -66,7 +74,7 @@ internal fun SwitchRow(title: String, checked: Boolean, onChange: (Boolean) -> U
 @Composable
 internal fun SettingsScreen(
     scroll: ScrollState, version: String, updating: Boolean, percent: Int?,
-    message: String, onCheck: () -> Unit, onCancel: () -> Unit
+    progress: String, onCheck: () -> Unit, onCancel: () -> Unit
 ) {
     Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
         Box(Modifier.heightIn(min = 76.dp), contentAlignment = Alignment.CenterStart) {
@@ -89,7 +97,7 @@ internal fun SettingsScreen(
                     if (percent == null) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else LinearProgressIndicator(progress = { percent / 100f }, modifier = Modifier.fillMaxWidth())
                 }
-                if (message.isNotBlank()) Text(message + (percent?.let { " $it%" } ?: ""),
+                if (progress.isNotBlank()) Text(progress + (percent?.let { " $it%" } ?: ""),
                     Modifier.padding(top = 6.dp, bottom = 14.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium)
             }

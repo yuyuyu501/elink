@@ -1,5 +1,6 @@
 package com.elink.client
 
+import androidx.compose.runtime.*
 import java.nio.ByteBuffer
 import kotlinx.serialization.json.*
 
@@ -34,7 +35,7 @@ internal data class TouchContact(val id: Int, val x: Int, val y: Int, val phase:
     }
 }
 
-internal fun extendedKey(vk: Int) = vk in 33..40 || vk == 46
+internal fun extendedKey(vk: Int) = vk in 33..40 || vk in 44..46 || vk in 91..93 || vk == 111 || vk == 144
 
 /** Main-thread only. The input epoch is independent of the video revision. */
 internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) {
@@ -43,7 +44,11 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     private var touchSequence = 0L
     var onTouchFailure: () -> Unit = {}
     private var position: Position? = null
-    private val keys = linkedSetOf<Pair<Int, Boolean>>()
+    private val keys = linkedMapOf<Pair<Int, Boolean>, MutableSet<Any>>()
+    private var touchFailed = false
+    val liveEpoch: Long? get() = epoch.takeIf { active && !recovering }
+    var keyGeneration by mutableIntStateOf(0)
+        private set
     private val buttons = linkedSetOf<Int>()
     private var pending: Position? = null
     private var recovering = false
@@ -51,10 +56,12 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     var active = false
         private set
 
-    private fun send(message: JsonObject, motion: Boolean = false) {
+    private fun send(message: JsonObject, motion: Boolean = false): Boolean {
         if (!write(if (motion) "motion" else "control", ControlFrame.encode(message))) {
             if (motion) pending = position else reset()
+            return false
         }
+        return true
     }
 
     private fun focus(enabled: Boolean) {
@@ -97,7 +104,10 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
                     reset(); recovering = true; start(textAllowed)
                 }
                 "input_ready" -> recovering = false
-                "touch_failed" -> onTouchFailure()
+                "touch_failed" -> if (!touchFailed) {
+                    touchFailed = true
+                    onTouchFailure()
+                }
             }
         }
     }
@@ -137,11 +147,10 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         event("mouse_button") { put("button", button); put("pressed", down) }
     }
 
-    fun touch(contacts: List<TouchContact>) {
-        if (!active || recovering || contacts.isEmpty() || contacts.size > 10) return
-        val ids = contacts.map { it.id }
-        if (ids.toSet().size != ids.size) return
-        send(buildJsonObject {
+    fun touch(contacts: List<TouchContact>): Boolean {
+        if (liveEpoch == null || touchFailed || contacts.size !in 1..10) return false
+        if (contacts.distinctBy { it.id }.size != contacts.size) return false
+        return send(buildJsonObject {
             put("kind", "input"); put("event_type", "touch")
             putJsonObject("extra") {
                 put("epoch", epoch)
@@ -166,14 +175,30 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         event("mouse_wheel") { put("delta", delta.coerceIn(-12000, 12000)) }
     }
 
-    fun key(vk: Int, down: Boolean, extended: Boolean = extendedKey(vk)) {
-        if (!active || recovering || vk !in 1..255) return
+    // A physical key, a finger and a shortcut may own the same key concurrently.
+    fun key(
+        vk: Int, down: Boolean, extended: Boolean = extendedKey(vk), owner: Any = this,
+        repeat: Boolean = false
+    ) {
+        if (liveEpoch == null || vk !in 1..255) return
         val key = vk to extended
-        if (down) keys.add(key) else if (!keys.remove(key)) return
+        if (down && repeat) {
+            if (keys[key]?.contains(owner) != true) return
+        } else if (down) {
+            val owners = keys.getOrPut(key) { mutableSetOf() }
+            if (!owners.add(owner) || owners.size > 1) return
+        } else {
+            val owners = keys[key] ?: return
+            if (!owners.remove(owner) || owners.isNotEmpty()) return
+            keys.remove(key)
+        }
         event("key", extended = extended) { put("key_code", vk); put("scan_code", 0); put("pressed", down) }
     }
 
-    fun tapKey(vk: Int) { key(vk, true); key(vk, false) }
+    fun tapKey(vk: Int) {
+        val owner = Any()
+        key(vk, true, owner = owner); key(vk, false, owner = owner)
+    }
 
     fun commit(value: String) {
         if (!active || !textAllowed || recovering) return
@@ -199,7 +224,13 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
     }
 
     fun releaseButtons() { buttons.toList().forEach { button(it, false) } }
-    fun releaseKeys() { keys.toList().asReversed().forEach { (vk, ext) -> key(vk, false, ext) } }
+    fun releaseKeys() {
+        for ((vk, ext) in keys.keys.toList().asReversed()) {
+            event("key", extended = ext) { put("key_code", vk); put("scan_code", 0); put("pressed", false) }
+        }
+        keys.clear()
+        keyGeneration++
+    }
     fun stop() {
         if (!active) return
         releaseButtons(); releaseKeys()
@@ -207,7 +238,7 @@ internal class InputChannel(private val write: (String, ByteBuffer) -> Boolean) 
         reset()
     }
     private fun reset() {
-        keys.clear(); buttons.clear(); position = null; pending = null
+        keys.clear(); keyGeneration++; buttons.clear(); position = null; pending = null
         active = false; recovering = false; sequence = 0
     }
 }

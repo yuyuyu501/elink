@@ -7,6 +7,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -22,6 +23,7 @@ from PySide6.QtNetwork import (
 )
 
 from backend.platform import Platform, PlatformInfo
+from frontend.desktop import discovery, paths
 from frontend.desktop.discovery import DISCOVERY_PORTS, PEER_TTL_S, PROTOCOL, DiscoveryService
 from frontend.desktop.network_candidates import candidate_addresses, network_candidates
 from frontend.desktop.network_interfaces import network_interfaces
@@ -159,6 +161,77 @@ class NetworkCandidateTests(unittest.TestCase):
         for opener in (mock_open(read_data=""), MagicMock(side_effect=PermissionError)):
             with patch("sys.platform", "linux"), patch("builtins.open", opener):
                 self.assertEqual(network_candidates([interface()]), [])
+
+
+class DeviceIdentityTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, ELINK_DATA_DIR=str(self.root)))
+        paths.ensure_dirs(self.root)
+        self.path = self.root / "config" / "device_id.txt"
+
+    def test_first_start_keeps_old_identity_then_ignores_network_and_version_changes(self):
+        with (
+            patch.object(socket, "gethostname", return_value="test-machine"),
+            patch.object(discovery.uuid, "getnode", return_value=1234),
+        ):
+            old = discovery._machine_id()
+            self.assertEqual(len(old), 16)
+            with patch.object(discovery, "_machine_id", wraps=discovery._machine_id) as generate:
+                self.assertEqual(discovery.load_device_id(self.root), old)
+                generate.assert_called_once_with()
+        self.assertEqual(self.path.read_text(encoding="ascii").strip(), old)
+        with (
+            patch.object(socket, "gethostname", return_value="renamed"),
+            patch.object(discovery.uuid, "getnode", return_value=4321),
+            patch.object(discovery, "__version__", "9.0.0"),
+            patch.object(discovery, "QSaveFile", side_effect=AssertionError),
+        ):
+            self.assertNotEqual(discovery._machine_id(), old)
+            with patch.object(discovery, "_machine_id", side_effect=AssertionError):
+                self.assertEqual(discovery.load_device_id(self.root), old)
+                self.assertEqual(DiscoveryService(instance_id="a" * 32).identity, "a" * 32)
+
+    def test_valid_ids_are_not_truncated_or_rewritten(self):
+        for size in (8, 16, 32, 64):
+            raw = b"f" * size + b"\r\n"
+            self.path.write_bytes(raw)
+            with patch.object(discovery, "QSaveFile", side_effect=AssertionError):
+                self.assertEqual(discovery.load_device_id(self.root), "f" * size)
+            self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_corrupt_or_inaccessible_identity_is_never_regenerated(self):
+        self.enterContext(patch.object(discovery, "_machine_id", side_effect=AssertionError))
+        for raw in (b"", b"a" * 7, b"b" * 65, b"not-an-id", b"a" * 16 + b"\nother", b"\xff"):
+            self.path.write_bytes(raw)
+            with self.assertRaisesRegex(RuntimeError, "设备 ID"):
+                discovery.load_device_id(self.root)
+            self.assertEqual(self.path.read_bytes(), raw)
+        with (
+            patch.object(Path, "open", side_effect=PermissionError),
+            self.assertRaisesRegex(RuntimeError, "读取.*设备 ID"),
+        ):
+            discovery.load_device_id(self.root)
+
+    def test_failed_initial_save_or_mismatched_readback_does_not_return_a_temporary_id(self):
+        self.enterContext(patch.object(discovery, "_machine_id", return_value="a" * 16))
+        for failure in ("open", "write", "commit", "readback"):
+            with self.subTest(failure=failure), patch.object(discovery, "QSaveFile") as save:
+                file = save.return_value
+                file.open.return_value = failure != "open"
+                file.write.side_effect = (lambda data: len(data) - 1) if failure == "write" else len
+                file.commit.return_value = failure != "commit"
+                if failure == "readback":
+                    file.commit.side_effect = lambda: bool(self.path.write_bytes(b"b" * 16))
+                with self.assertRaisesRegex(RuntimeError, "设备 ID"):
+                    discovery.load_device_id(self.root)
+                if failure == "write":
+                    file.cancelWriting.assert_called_once()
+                    file.commit.assert_not_called()
+                if failure == "readback":
+                    self.assertEqual(self.path.read_bytes(), b"b" * 16)
+                else:
+                    self.assertFalse(self.path.exists())
 
 
 class DiscoveryTests(unittest.TestCase):

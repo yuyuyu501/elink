@@ -344,6 +344,7 @@ class StreamWindow(QWidget):
         self.title = self.toolbar.title
         self.pill = self.toolbar.pill
         self.notice = NoticeBar(self)
+        self.notice.presented.connect(self._notice_presented)
         self.panel = StreamMenu("", self)
         self.panel.setMinimumWidth(200)
         self._picture_ready = False
@@ -384,8 +385,6 @@ class StreamWindow(QWidget):
         self.capture_menu.addSeparator()
         self.capture_status = self.capture_menu.addAction("")
         self.capture_status.setEnabled(False)
-        self.capture_failure = self.capture_menu.addAction("")
-        self.capture_failure.setEnabled(False)
         self.capture_choices.triggered.connect(self._submit_capture)
         self.refresh_capture(None)
         modes = DISPLAY_MODES if detect().is_windows else (DISPLAY_MODES[-1],)
@@ -543,10 +542,6 @@ class StreamWindow(QWidget):
 
     def refresh_capture(self, connection):
         choices = getattr(connection, "capture_choices", ())
-        error = getattr(connection, "capture_error", "")
-        self.capture_failure.setVisible(bool(error))
-        if error:
-            self.capture_failure.setText("切换失败：" + " ".join(error.split())[:44])
         self.capture_menu.menuAction().setEnabled(bool(choices))
         for action in self.capture_choices.actions():
             action.setVisible(action.data() in choices)
@@ -759,6 +754,11 @@ class StreamWindow(QWidget):
         self.release_input()
         self.showMinimized()
 
+    def _notice_presented(self) -> None:
+        # A raw relative mouse grab would deliver even the local close click to the remote.
+        if QWidget.mouseGrabber() is self.preview:
+            self.release_input()
+
     def _layout(self) -> None:
         show_title = not self.isFullScreen() or not self.preview.captured
         self.toolbar.setVisible(show_title)
@@ -775,10 +775,7 @@ class StreamWindow(QWidget):
         self.preview.stats_top = TITLE_HEIGHT if self.isFullScreen() and show_title else 0
         self.preview.stats_right = 0
         self.preview.update()
-        self.notice.setGeometry(
-            16, top + 8, max(0, self.width() - 32), self.notice.sizeHint().height()
-        )
-        self.notice.raise_()
+        self.notice.place(top + 8)
         w, h, edge = self.width(), self.height(), 5
         rects = [
             (0, edge, edge, h - edge * 2),

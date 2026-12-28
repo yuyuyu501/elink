@@ -32,6 +32,7 @@ logger = get_logger(__name__)
 PLACEHOLDER_TITLE = "等待画面"
 PLACEHOLDER_HINT = "正在等待远端画面"
 HUD_MARGIN = 14
+HOVER_INSET = 2  # Qt 逻辑像素，仅用于越界后的悬停恢复。
 
 
 class PreviewWidget(QWidget):
@@ -89,7 +90,7 @@ class PreviewWidget(QWidget):
         self._source_size = QSize(0, 0)
         self._scaled = None
         self._scaled_key = None
-        self._hover_resume = False
+        self._hover_resume: tuple[int, int, int, int] | None = None
         self._native_frame = None
         self._surface = self._overlay = None
         self._gpu_failed = False
@@ -366,8 +367,12 @@ class PreviewWidget(QWidget):
         else:
             self.update()
 
-    def video_contains(self, position) -> bool:
+    def video_contains(
+        self, position: QPoint | QPointF, *, inset: tuple[int, int, int, int] | None = None
+    ) -> bool:
         rect = self._target_rect()
+        if inset is not None:
+            rect = rect.adjusted(*inset)
         return (
             not rect.isEmpty()
             and rect.x() <= position.x() < rect.x() + rect.width()
@@ -398,11 +403,12 @@ class PreviewWidget(QWidget):
             or self._set_input_focus is None
         ):
             return False
+        self._hover_resume = None
+        self._warp_position = None
         self.setFocus()
         if not self._set_input_focus(True):
             return False
         self.captured = True
-        self._hover_resume = False
         self._absolute_last = self._absolute_position = None
         self._software_position = self.mapFromGlobal(QCursor.pos())
         self._sync_pointer()
@@ -433,9 +439,30 @@ class PreviewWidget(QWidget):
         self.capture_changed.emit(True)
         return True
 
-    def release_input(self, *, reason="主动释放", resume=False) -> None:
-        was_captured = self.captured
-        self._hover_resume = resume and (was_captured or self._hover_resume)
+    def release_input(
+        self,
+        *,
+        reason: str = "主动释放",
+        resume: bool = False,
+        position: QPoint | QPointF | None = None,
+    ) -> None:
+        if not resume:
+            self._hover_resume = None
+            self._warp_position = None
+        if not self.captured:
+            return
+        if resume:
+            # MouseMove 后还可能收到 Leave。只在首次释放时记下穿过的边，
+            # 不缓存旧画面矩形，窗口缩放后按新的画面范围判断。
+            if position is None:
+                position = self.mapFromGlobal(QCursor.pos())
+            rect = self._target_rect()
+            self._hover_resume = (
+                HOVER_INSET if position.x() < rect.left() else 0,
+                HOVER_INSET if position.y() < rect.top() else 0,
+                -HOVER_INSET if position.x() >= rect.x() + rect.width() else 0,
+                -HOVER_INSET if position.y() >= rect.y() + rect.height() else 0,
+            )
         self.captured = False
         self._input_timer.stop()
         self._qt_keys_down.clear()
@@ -446,13 +473,12 @@ class PreviewWidget(QWidget):
         self.unsetCursor()
         self._sensitivity.remainder = [0.0, 0.0]
         self._absolute_last = self._absolute_position = None
-        self._software_position = self._warp_position = None
+        self._software_position = None
         self._refresh_pointer()
-        if was_captured:
-            logger.info("预览释放输入: %s", reason)
-            if self._set_input_focus is not None:
-                self._set_input_focus(False)
-            self.capture_changed.emit(False)
+        logger.info("预览释放输入: %s", reason)
+        if self._set_input_focus is not None:
+            self._set_input_focus(False)
+        self.capture_changed.emit(False)
 
     def _poll_keyboard(self) -> None:
         hook = self._keyboard_hook
@@ -467,13 +493,11 @@ class PreviewWidget(QWidget):
             self.release_input(reason="失焦")
             return
         # 分辨率或窗口尺寸变化可能让静止的指针落入黑边，不一定再收到 MouseMove。
-        if (
-            not self._relative
-            and QApplication.platformName() == "windows"
-            and not self.video_contains(self.mapFromGlobal(QCursor.pos()))
-        ):
-            self.release_input(reason="离开画面", resume=True)
-            return
+        if not self._relative and QApplication.platformName() == "windows":
+            position = self.mapFromGlobal(QCursor.pos())
+            if not self.video_contains(position):
+                self.release_input(reason="离开画面", resume=True, position=position)
+                return
         for event in hook.read_all():
             if hook is not self._keyboard_hook or not self.captured:
                 break
@@ -488,12 +512,20 @@ class PreviewWidget(QWidget):
             if not self._send_input(event):
                 self.release_input()
 
+    def _is_warp_echo(self, position: QPoint | QPointF) -> bool:
+        return (
+            self._warp_position is not None
+            and (QPointF(position) - self._warp_position).manhattanLength() < 1.5
+        )
+
     def _absolute_motion(self, position) -> None:
         position = QPointF(position)
-        if (
-            self._warp_position is not None
-            and (position - self._warp_position).manhattanLength() < 1.5
-        ):
+        if not self.video_contains(position):
+            # 只给远端最后一个边缘坐标，不能用灵敏度修正把本机指针拉回画面。
+            self._send_absolute_position(position)
+            self.release_input(reason="进入黑边", resume=True, position=position)
+            return
+        if self._is_warp_echo(position):
             self._warp_position = None
             return
         if self._absolute_last is not None:
@@ -514,6 +546,11 @@ class PreviewWidget(QWidget):
         if self._sensitivity.factor != 1 and QApplication.platformName() == "windows":
             self._warp_position = QPointF(position.toPoint())
             QCursor.setPos(self.mapToGlobal(position.toPoint()))
+        self._send_absolute_position(position)
+        if self.mouse_mode == "local" and not self._native_pointer():
+            self._refresh_pointer()
+
+    def _send_absolute_position(self, position: QPointF) -> None:
         point = self.normalized_position(position)
         if point is not None:
             self._send(
@@ -524,15 +561,11 @@ class PreviewWidget(QWidget):
                     extra={"coordinates": "normalized"},
                 )
             )
-        if self.mouse_mode == "local" and not self._native_pointer():
-            self._refresh_pointer()
 
     def mouseMoveEvent(self, event) -> None:
         self.resume_hover_input(event.position())
         if self.captured and not self._relative:
             self._absolute_motion(event.position())
-            if not self.video_contains(event.position()):
-                self.release_input(reason="进入黑边", resume=True)
         event.accept()
 
     def mousePressEvent(self, event) -> None:
@@ -664,22 +697,21 @@ class PreviewWidget(QWidget):
             self._absolute_motion(event.position())
         super().enterEvent(event)
 
-    def resume_hover_input(self, position):
+    def resume_hover_input(self, position: QPoint | QPointF) -> bool:
         if (
-            not self._hover_resume
+            self._hover_resume is None
             or self.captured
             or not self.control_enabled
             or not self.window().isActiveWindow()
             or QApplication.activeModalWidget() is not None
             or QApplication.activePopupWidget() is not None
-            or not self.video_contains(position)
+            or not self.video_contains(position, inset=self._hover_resume)
+            or self._is_warp_echo(position)
         ):
-            return
-        hit = QApplication.widgetAt(self.mapToGlobal(position.toPoint()))
-        if hit in (self._surface, self._overlay):
-            hit = self
-        if hit is not self:
-            return
+            return False
+        hit = QApplication.widgetAt(self.mapToGlobal(QPointF(position).toPoint()))
+        if hit is None or hit not in (self, self._surface, self._overlay):
+            return False
         return self.capture_input()
 
     def _confine_cursor(self) -> None:

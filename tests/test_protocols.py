@@ -160,6 +160,17 @@ def test_control_frame_resync() -> None:
     assert decoder.dropped == 2
 
 
+def test_hevc_rtp_payloads_without_donl() -> None:
+    # Independent RFC 7798 vectors: a single VPS and a fragmented IDR (type 19).
+    data = b"\x00\x00\x01\x40\x01abcd\x00\x00\x01\x26\x01abcdefgh"
+    assert list(packetize_video("hevc", data, limit=6)) == [
+        b"\x40\x01abcd",
+        b"\x62\x01\x93abc",
+        b"\x62\x01\x13def",
+        b"\x62\x01\x53gh",
+    ]
+
+
 def test_hevc_and_av1_rtp_fragment_roundtrip() -> None:
     body = bytes(range(1, 256)) * 10
     for codec, original in (
@@ -168,6 +179,12 @@ def test_hevc_and_av1_rtp_fragment_roundtrip() -> None:
     ):
         payloads = list(packetize_video(codec, original))
         assert len(payloads) > 2
+        assert all(0 < len(payload) <= 1200 for payload in payloads)
+        if codec == "av1":
+            assert payloads[0][0] & 8 and not any(p[0] & 8 for p in payloads[1:])
+            assert payloads[1][0] & 64 and payloads[-1][0] & 128
+        else:
+            assert payloads[1][2] & 128 and payloads[-1][2] & 64
         framed = b"".join(len(p).to_bytes(2, "big") + p for p in payloads)
         assert depacketize_video(codec, framed) == original
         try:

@@ -107,6 +107,10 @@ internal object Wire {
         val m = decode(line.toByteArray())
         val kind = m.string("kind")
         require(m.string("proto") == SESSION && kind.isNotBlank())
+        if ("mobile_video_v1" in m && m.flag("mobile_video_v1")) {
+            require(kind in setOf("request", "capabilities", "ready"))
+            if (kind != "capabilities") require(m["mobile_session_v1"] == JsonPrimitive(true))
+        }
         if ((kind == "request" || kind == "ready") && "mobile_session_v1" in m && m.flag("mobile_session_v1")) {
             require(validId(m.string("id")) && validId(m.string("target")) && validId(m.string("session")))
             require(m["id"] != m["target"])

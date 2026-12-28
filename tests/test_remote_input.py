@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QMouseEvent, QWheelEvent
+from PySide6.QtGui import QCursor, QEnterEvent, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -125,6 +125,175 @@ class InputSessionTests(unittest.TestCase):
                 InputEvent(EventType.KEY, key_code=37, pressed=True, extra={"extended": True})
             )
             self.assertTrue(sink.call_args.args[0].union.ki.dwFlags & win.KEYEVENTF_EXTENDEDKEY)
+            for vk, extended in (
+                (13, False),
+                (13, True),
+                (97, False),
+                (111, True),
+                (144, True),
+                (91, True),
+            ):
+                for pressed in (True, False):
+                    injector.inject(
+                        InputEvent(
+                            EventType.KEY,
+                            key_code=vk,
+                            pressed=pressed,
+                            extra={"extended": extended},
+                        )
+                    )
+                    key = sink.call_args.args[0].union.ki
+                    self.assertEqual(bool(key.dwFlags & win.KEYEVENTF_EXTENDEDKEY), extended)
+                    self.assertEqual(bool(key.dwFlags & win.KEYEVENTF_KEYUP), not pressed)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows SendInput structure")
+    def test_mobile_keys_map_once_per_press_and_release_the_same_physical_key(self):
+        from backend.input_injection.windows import send_input as win
+
+        adapter = win.SendInputInjector(mobile_keys=True)
+        with (
+            patch.object(adapter, "_send", return_value=True) as sink,
+            patch.object(
+                win.user32, "MapVirtualKeyExW", side_effect=[0x11, 0xE04B, 0, 0x1C, 0x1C]
+            ) as mapping,
+        ):
+            for vk, ext, expected, extended in (
+                (87, False, 0x11, False),
+                (37, True, 0x4B, True),
+                (186, False, 0, False),
+                (13, False, 0x1C, False),
+                (13, True, 0x1C, True),
+            ):
+                for pressed in (True, False):
+                    adapter.inject(
+                        InputEvent(
+                            EventType.KEY, key_code=vk, pressed=pressed, extra={"extended": ext}
+                        )
+                    )
+                    sent = sink.call_args.args[0].union.ki
+                    self.assertEqual((sent.wVk, sent.wScan), (0 if expected else vk, expected))
+                    self.assertEqual(bool(sent.dwFlags & win.KEYEVENTF_EXTENDEDKEY), extended)
+                    self.assertEqual(bool(sent.dwFlags & win.KEYEVENTF_SCANCODE), bool(expected))
+                    self.assertEqual(bool(sent.dwFlags & win.KEYEVENTF_KEYUP), not pressed)
+            adapter.inject(key())
+            self.assertEqual(sink.call_args.args[0].union.ki.wScan, 30)
+            self.assertEqual(mapping.call_count, 5)
+            self.assertFalse(adapter._mobile_down)
+
+    def test_abnormal_exit_releases_combo_in_reverse_order(self):
+        inject = Mock(return_value=True)
+        host = InputSession(inject)
+        host.receive(focus())
+        for code in (17, 16, 83):
+            host.receive(InputEvent(EventType.KEY, key_code=code, pressed=True, extra={"epoch": 1}))
+        host.release()
+        ups = [call.args[0].key_code for call in inject.call_args_list if not call.args[0].pressed]
+        self.assertEqual(ups, [83, 16, 17])
+
+    def test_stationary_contacts_get_full_updates_without_renewing_the_lease(self):
+        frames = []
+        session = InputSession(lambda e: frames.append(e) or True, allow_touch=True)
+        points = [dict(id=i, x=500, y=i, phase="down") for i in (3, 7)]
+        event = InputEvent(EventType.TOUCH, extra=dict(epoch=1, touch_seq=1, contacts=points))
+        with patch("backend.input_injection.session.time.monotonic", return_value=10.0) as clock:
+            session.receive(focus())
+            self.assertTrue(session.receive(event))
+            clock.return_value = 10.01
+            session.watchdog()
+            self.assertEqual(len(frames), 1)
+            for t in (10.1, 10.2, 11.9):
+                clock.return_value = t
+                session.watchdog()
+                self.assertEqual(
+                    frames[-1].extra["contacts"], [dict(p, phase="move") for p in points]
+                )
+            self.assertEqual((session._touch_seq, session.heartbeat), (1, 10))
+            clock.return_value = 12.1
+            session.watchdog()
+            session.watchdog()
+            self.assertFalse(session.active)
+            self.assertEqual(len(frames), 5)
+            self.assertEqual(
+                frames[-1].extra["contacts"], [dict(p, phase="cancel") for p in points]
+            )
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows touch adapter")
+    def test_touch_rejection_cleans_last_frame_once_and_does_not_release_keyboard(self):
+        from backend.input_injection.windows.send_input import SendInputInjector
+        from backend.input_injection.windows.touch_inject import NativeTouchInjector
+
+        api = Mock()
+        adapter = SendInputInjector()
+        touch = NativeTouchInjector(region=(0, 0, 1920, 1080), api=api)
+        adapter._touch_checked, adapter._touch_injector = True, touch
+        notify = Mock()
+        session = InputSession(adapter.inject, allow_touch=True, notify=notify)
+        session.receive(focus())
+        points = [dict(id=i, x=12000, y=22000, phase="down") for i in (1, 2)]
+
+        def frame(seq, contacts):
+            return InputEvent(
+                EventType.TOUCH, extra=dict(epoch=1, touch_seq=seq, contacts=contacts)
+            )
+
+        self.assertTrue(session.receive(frame(1, points)))
+        last = dict(touch.active)
+        bad = [dict(p, phase="cancel", x=31000) for p in points]
+        self.assertFalse(session.receive(frame(2, bad)))
+        self.assertFalse(session.receive(frame(3, points)))
+        self.assertFalse(touch.active or session._touch_contacts)
+        cancelled = api.InjectTouchInput.call_args.args[1]
+        self.assertEqual(
+            [i.pointerInfo.ptPixelLocation.x for i in cancelled], [p[0] for p in last.values()]
+        )
+        notify.assert_called_once_with(ControlCommand("touch_failed", {"epoch": 1}))
+        with patch.object(adapter, "_send", return_value=True):
+            self.assertTrue(session.receive(key()))
+            session.release()
+        self.assertEqual(api.InjectTouchInput.call_count, 2)
+
+    def test_touch_retry_preserves_first_system_failure_over_cleanup_failure(self):
+        from backend.input_injection.windows.touch_inject import NativeTouchInjector
+
+        api = Mock()
+        api.InjectTouchInput.side_effect = [False, True, False, False]
+        adapter = NativeTouchInjector(region=(0, 0, 100, 100), api=api)
+
+        def frame(phase):
+            return InputEvent(
+                EventType.TOUCH, extra={"contacts": [dict(id=1, x=3, y=5, phase=phase)]}
+            )
+
+        with patch("ctypes.get_last_error", side_effect=[21, 1460, 87], create=True):
+            self.assertTrue(adapter.inject(frame("down")))
+            self.assertFalse(adapter.inject(frame("move")))
+            adapter.close()
+        self.assertEqual(adapter.last_error, 1460)
+        self.assertFalse(adapter.active or adapter.available)
+        self.assertEqual(api.InjectTouchInput.call_count, 4)
+
+    def test_touch_system_exception_uses_the_same_one_shot_cleanup(self):
+        from backend.input_injection.windows.touch_inject import NativeTouchInjector
+
+        api = Mock()
+        api.InjectTouchInput.side_effect = [True, OSError(1460, "submit"), OSError(87, "cleanup")]
+        adapter = NativeTouchInjector(region=(0, 0, 100, 100), api=api)
+        notify = Mock()
+        session = InputSession(adapter.inject, allow_touch=True, notify=notify)
+        session.receive(focus())
+        for seq, phase in enumerate(("down", "move"), 1):
+            frame = InputEvent(
+                EventType.TOUCH,
+                extra=dict(epoch=1, touch_seq=seq, contacts=[dict(id=0, x=10, y=30, phase=phase)]),
+            )
+            self.assertEqual(session.receive(frame), phase == "down")
+        session.watchdog()
+        session.release()
+        adapter.close()
+        self.assertEqual(adapter.last_error, 1460)
+        self.assertFalse(adapter.active or adapter.available)
+        self.assertEqual(api.InjectTouchInput.call_count, 3)
+        notify.assert_called_once_with(ControlCommand("touch_failed", {"epoch": 1}))
 
     def test_timeout_recovery_measures_first_success_once(self):
         host = InputSession(lambda e: e.x > 0)
@@ -461,6 +630,38 @@ class InputSessionTests(unittest.TestCase):
         self.assertEqual(cancelled.extra["contacts"][0]["id"], 7)
         self.assertEqual(cancelled.extra["contacts"][0]["phase"], "cancel")
 
+    def test_false_key_up_is_retried_before_new_focus_and_none_completes_release(self):
+        inject = Mock(side_effect=[True, False, False, None])
+        session = InputSession(inject)
+        session.receive(focus())
+        self.assertTrue(session.receive(key()))
+        self.assertFalse(session.receive(key(pressed=False)))
+        self.assertFalse(session.receive(focus(2)))
+        self.assertFalse(session.active)
+        self.assertFalse(session.receive(key(2)))
+        self.assertTrue(session.receive(focus(2)))
+        session.release()
+        self.assertEqual(
+            [call.args[0].pressed for call in inject.call_args_list], [True, False, False, False]
+        )
+
+    def test_watchdog_retains_failed_button_release_without_reactivating_input(self):
+        inject = Mock(side_effect=[True, False, True])
+        session = InputSession(inject)
+        session.receive(focus())
+        session.receive(
+            InputEvent(EventType.MOUSE_BUTTON, button=1, pressed=True, extra={"epoch": 1})
+        )
+        session.heartbeat = time.monotonic() - 3
+        session.watchdog()
+        self.assertFalse(session.active)
+        self.assertFalse(session.receive(focus()))
+        session.release()
+        session.release()
+        self.assertEqual(
+            [call.args[0].pressed for call in inject.call_args_list], [True, False, False]
+        )
+
     def test_failed_release_is_retried_without_losing_other_held_keys(self):
         self.session.receive(focus())
         self.session.receive(key())
@@ -527,6 +728,35 @@ class WindowInputTests(unittest.TestCase):
                 self.preview.video_contains(QPointF(rect.x() + rect.width(), rect.y()))
             )
 
+    def test_transient_send_error_releases_preview_until_user_clicks_again(self):
+        service = SessionService()
+        service._mode = "viewer"
+        service._viewer_live = ViewerSettings(control_enabled=True)
+        channel = service._control = Mock(state=ChannelState.OPEN)
+        service.input_available.connect(self.window.set_input_available)
+        self.preview.bind_input(service.send_input, service.set_input_focus)
+        self.assertTrue(self.preview.capture_input())
+        channel.send_event.side_effect = OSError("busy")
+        with patch.object(service, "_input_failure"):
+            self.preview._send(key())
+        self.assertFalse(self.preview.captured)
+        self.assertFalse(service._input_captured)
+        self.assertTrue(self.preview.control_enabled)
+        self.assertFalse(channel.send_command.call_args.args[0].args["active"])
+        channel.send_event.side_effect = None
+        QTest.mouseClick(
+            self.preview, Qt.MouseButton.LeftButton, pos=self.preview._target_rect().center()
+        )
+        self.assertTrue(self.preview.captured)
+        self.assertTrue(service._input_captured)
+        self.assertEqual(
+            sum(
+                call.args[0].event_type == EventType.KEY
+                for call in channel.send_event.call_args_list
+            ),
+            1,
+        )
+
     def test_first_click_moves_before_down_and_up_and_keyboard_is_single(self):
         point = self.preview._target_rect().center()
         QTest.mouseClick(self.preview, Qt.MouseButton.LeftButton, pos=point)
@@ -590,23 +820,126 @@ class WindowInputTests(unittest.TestCase):
         self.assertFalse(self.events)
         self.assertFalse(self.focuses)
 
+    def move(self, point):
+        pos = QPointF(point)
+        APP.sendEvent(
+            self.preview,
+            QMouseEvent(
+                QEvent.Type.MouseMove,
+                pos,
+                pos,
+                Qt.MouseButton.NoButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            ),
+        )
+
+    def test_edge_jitter_releases_once_and_only_insets_the_crossed_edges(self):
+        view = self.preview
+        rect = view._target_rect()
+        x, y = rect.center().x(), rect.center().y()
+        for edge, inward in (
+            (QPoint(rect.left(), y), QPoint(1, 0)),
+            (QPoint(rect.right(), y), QPoint(-1, 0)),
+            (QPoint(x, rect.top()), QPoint(0, 1)),
+            (QPoint(x, rect.bottom()), QPoint(0, -1)),
+            (rect.topLeft(), QPoint(1, 1)),
+            (rect.topRight(), QPoint(-1, 1)),
+            (rect.bottomLeft(), QPoint(1, -1)),
+            (rect.bottomRight(), QPoint(-1, -1)),
+        ):
+            with (
+                self.subTest(edge=edge),
+                patch.object(QApplication, "widgetAt", return_value=view),
+                patch.object(view, "unsetCursor", wraps=view.unsetCursor) as restore,
+            ):
+                self.focuses.clear()
+                self.events.clear()
+                self.assertTrue(view.capture_input())
+                for _ in range(5):
+                    self.move(edge - inward)
+                    APP.sendEvent(view, QEvent(QEvent.Type.Leave))
+                    pos = QPointF(edge)
+                    APP.sendEvent(view, QEnterEvent(pos, pos, pos))
+                    self.move(edge + inward)
+                if inward.x() and inward.y():
+                    self.move(QPoint(x, edge.y() + inward.y()))
+                    self.move(QPoint(edge.x() + inward.x(), y))
+                self.assertEqual(self.focuses, [True, False])
+                self.assertEqual(len(self.events), 1)
+                restore.assert_called_once()
+                self.move(edge + inward * 2)
+                self.move(rect.center())
+                self.assertEqual(self.focuses, [True, False, True])
+                view.release_input()
+
+    def test_hover_checks_actual_hit_but_click_can_recapture_on_the_edge(self):
+        view = self.preview
+        rect = view._target_rect()
+        edge = QPoint(rect.left(), rect.center().y())
+        self.assertTrue(view.capture_input())
+        self.move(edge - QPoint(1, 0))
+        with patch.object(QApplication, "widgetAt", return_value=None):
+            self.move(rect.center())
+        self.assertFalse(view.captured)
+        with patch.object(QApplication, "widgetAt", return_value=view):
+            self.move(QPoint(rect.center().x(), rect.top()))
+            self.assertTrue(view.captured)
+            self.move(edge - QPoint(1, 0))
+            self.move(edge)
+            self.assertFalse(view.captured)
+            QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=edge)
+            self.assertTrue(view.captured)
+            self.assertEqual(self.events[-1].event_type, EventType.MOUSE_BUTTON)
+            self.move(edge - QPoint(1, 0))
+            self.window.set_input_available(False)
+            self.window.set_input_available(True)
+            self.move(rect.center())
+            self.assertFalse(view.captured)
+
+    def test_final_edge_send_failure_cannot_rearm_hover(self):
+        view = self.preview
+        rect = view._target_rect()
+        self.assertTrue(view.capture_input())
+        with (
+            patch.object(view, "_send_input", return_value=False),
+            patch.object(QApplication, "widgetAt", return_value=view),
+        ):
+            self.move(QPoint(rect.left() - 1, rect.center().y()))
+            self.move(rect.center())
+        self.assertEqual(self.focuses, [True, False])
+        self.assertFalse(view._hover_resume)
+
+    def test_scaled_pointer_warp_cannot_pull_mouse_back_after_exit(self):
+        view = self.preview
+        rect = view._target_rect()
+        center = rect.center()
+        view.set_sensitivity(-5)
+        self.assertTrue(view.capture_input())
+        with (
+            patch.object(QApplication, "platformName", return_value="windows"),
+            patch.object(QCursor, "setPos") as warp,
+        ):
+            self.move(center)
+            self.move(center + QPoint(10, 0))
+            echo = view.mapFromGlobal(warp.call_args.args[0])
+            self.assertEqual(echo, center + QPoint(5, 0))
+            warp.reset_mock()
+            self.move(QPoint(rect.left() - 1, center.y()))
+            warp.assert_not_called()
+        self.assertEqual(self.events[-1].x, 0)
+        with patch.object(QApplication, "widgetAt", return_value=view):
+            pos = QPointF(echo)
+            APP.sendEvent(view, QEnterEvent(pos, pos, pos))
+            self.move(echo)
+            self.assertFalse(view.captured)
+            self.move(center)
+            self.assertTrue(view.captured)
+        self.assertEqual(self.focuses, [True, False, True])
+
     def test_black_bar_reentry_resumes_once_but_manual_release_does_not(self):
         view = self.preview
         view.set_frame(Frame(data=bytes(1920 * 1080 * 4), width=1920, height=1080))
-
-        def move(point):
-            pos = QPointF(point)
-            APP.sendEvent(
-                view,
-                QMouseEvent(
-                    QEvent.Type.MouseMove,
-                    pos,
-                    pos,
-                    Qt.MouseButton.NoButton,
-                    Qt.MouseButton.NoButton,
-                    Qt.KeyboardModifier.NoModifier,
-                ),
-            )
 
         for height in (1040, 1080):
             self.window.resize(1920, height)
@@ -615,20 +948,20 @@ class WindowInputTests(unittest.TestCase):
             bar = QPoint(rect.left() - 1, rect.center().y())
             self.assertTrue(view.rect().contains(bar))
             self.assertTrue(view.capture_input())
-            move(bar)
+            self.move(bar)
             self.assertFalse(view.captured)
             self.assertEqual(self.events[-1].x, 0)
             self.events.clear()
             QTest.mouseClick(view, Qt.MouseButton.LeftButton, pos=bar)
             self.assertFalse(self.events)
             with patch.object(QApplication, "widgetAt", return_value=view):
-                move(rect.center())
+                self.move(rect.center())
                 self.assertTrue(view.captured)
                 self.assertEqual(len(self.events), 1)
                 self.assertEqual(self.events[0].x, view.normalized_position(rect.center())[0])
-                move(bar)
+                self.move(bar)
                 view.release_input()
-                move(rect.center())
+                self.move(rect.center())
                 self.assertFalse(view.captured)
 
     def test_focus_loss_panel_minimize_and_watch_each_release_capture(self):
@@ -816,6 +1149,30 @@ class WindowInputTests(unittest.TestCase):
         self.assertFalse(view.captured)
         self.assertTrue(view._hover_resume)
         self.assertFalse(self.events)
+        view.set_edge_padding(20)
+        rect = view._target_rect()
+        with patch.object(QApplication, "widgetAt", return_value=view):
+            self.move(QPoint(rect.left() + 1, rect.center().y()))
+            self.assertFalse(view.captured)
+            self.move(rect.center())
+            self.assertTrue(view.captured)
+
+    def test_leave_without_move_uses_the_pointer_edge_and_stop_cancels_resume(self):
+        view = self.preview
+        rect = view._target_rect()
+        edge = QPoint(rect.right(), rect.center().y())
+        self.assertTrue(view.capture_input())
+        with (
+            patch.object(QCursor, "pos", return_value=view.mapToGlobal(edge + QPoint(1, 0))),
+            patch.object(QApplication, "widgetAt", return_value=view),
+        ):
+            APP.sendEvent(view, QEvent(QEvent.Type.Leave))
+            self.move(edge)
+            self.assertFalse(view.captured)
+            self.window.set_session_active(False)
+            self.window.set_session_active(True)
+            self.move(rect.center())
+            self.assertFalse(view.captured)
 
     def test_local_mode_waits_for_cursor_free_video_before_capture(self):
         self.preview.set_mouse_mode("local")
@@ -1095,6 +1452,57 @@ class ServiceInputTests(unittest.TestCase):
 
     def tearDown(self):
         self.service._stop_control()
+
+    def test_waiting_for_disconnect_cannot_recapture_even_with_open_channel(self):
+        svc = self.service
+        self.assertTrue(svc.set_input_focus(True))
+        svc.expect_stop(stop_media=False)
+        self.assertFalse(svc._stop.is_set())
+        self.assertFalse(svc.set_input_focus(True))
+        self.assertFalse(svc.send_input(key()))
+        svc._control.send_event.assert_not_called()
+
+    def test_stale_capture_cannot_send_or_recover_after_channel_permission_or_stop_change(self):
+        for change in ("watch", "closed", "stop"):
+            with self.subTest(change=change):
+                svc = SessionService()
+                svc._mode = "viewer"
+                svc._viewer_live = ViewerSettings(control_enabled=True)
+                channel = svc._control = Mock(state=ChannelState.OPEN)
+                svc.set_input_focus(True)
+                if change == "watch":
+                    svc._viewer_live.control_enabled = False
+                elif change == "closed":
+                    channel.state = ChannelState.CLOSED
+                else:
+                    svc._stop.set()
+                self.assertFalse(svc.send_input(key()))
+                self.assertFalse(svc.input_heartbeat(channel))
+                svc.recover_input(channel, ControlCommand("input_expired", {"epoch": 1}), True)
+                self.assertFalse(svc.set_input_focus(True))
+                channel.send_event.assert_not_called()
+                self.assertEqual(
+                    sum(c.args[0].args["active"] for c in channel.send_command.call_args_list), 1
+                )
+
+    def test_failed_recovery_discards_pending_position_and_requires_explicit_focus(self):
+        svc = self.service
+        channel = svc._control
+        available = []
+        svc.input_available.connect(available.append)
+        svc.set_input_focus(True)
+        svc.send_input(InputEvent(EventType.MOUSE_MOVE, x=5, extra=dict(coordinates="normalized")))
+        channel.send_command.side_effect = [OSError("busy"), None, None]
+        with patch.object(svc, "_input_failure"):
+            svc.recover_input(channel, ControlCommand("input_expired", {"epoch": 1}), True)
+        self.assertEqual(available, [True])
+        self.assertFalse(svc._input_captured)
+        self.assertIsNone(svc._pending_position)
+        self.assertFalse(svc.send_input(key()))
+        self.assertTrue(svc.set_input_focus(True))
+        svc.recover_input(channel, ControlCommand("input_ready", {"epoch": 2}), True)
+        self.assertEqual(channel.send_reliable_event.call_count, 1)
+        channel.send_command.side_effect = None
 
     def test_events_require_capture_and_keep_epoch_order(self):
         self.assertFalse(self.service.send_input(key()))

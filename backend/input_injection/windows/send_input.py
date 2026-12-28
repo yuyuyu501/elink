@@ -43,6 +43,27 @@ KEYEVENTF_SCANCODE = 0x0008
 VK_PACKET = 0xE7
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.GetKeyboardLayout.argtypes = [wintypes.DWORD]
+user32.GetKeyboardLayout.restype = wintypes.HANDLE
+user32.MapVirtualKeyExW.argtypes = [wintypes.UINT, wintypes.UINT, wintypes.HANDLE]
+user32.MapVirtualKeyExW.restype = wintypes.UINT
+MAPVK_VK_TO_VSC_EX = 4
+
+
+def _mobile_scan(vk: int, extended: bool) -> tuple[int, bool]:
+    # Pause/PrintScreen may require a multi-byte sequence. Let Windows handle their VKs.
+    if vk in (0x13, 0x2C):
+        return 0, extended
+    window = user32.GetForegroundWindow()
+    thread = user32.GetWindowThreadProcessId(window, None) if window else 0
+    layout = user32.GetKeyboardLayout(thread)
+    code = user32.MapVirtualKeyExW(vk, MAPVK_VK_TO_VSC_EX, layout)
+    if not code & 0xFF or code >> 8 not in (0, 0xE0):
+        return 0, extended
+    return code & 0xFF, extended or code >> 8 == 0xE0
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -102,8 +123,13 @@ class SendInputInjector:
 
     backend = "sendinput"
 
-    def __init__(self, *, use_scan_codes: bool = True, region: tuple | None = None) -> None:
+    def __init__(
+        self, *, use_scan_codes: bool = True, region: tuple | None = None, mobile_keys: bool = False
+    ) -> None:
         self.use_scan_codes = use_scan_codes
+        self.mobile_keys = mobile_keys
+        self._mobile_down: dict[tuple[int, bool], tuple[int, bool]] = {}
+        self.touch_failure = ""
         self.region = region
         self.injected = 0
         self._motion_sample = None
@@ -144,9 +170,20 @@ class SendInputInjector:
 
     def _touch(self, event: protocol.InputEvent) -> bool:
         # Never replay a failed native gesture as an unexpected mouse click.
-        if self.touch_available() and self._touch_injector.inject(event):
+        if not self.touch_available():
+            self.touch_failure = "系统触控不可用"
+            return False
+        touch = self._touch_injector
+        if touch.inject(event):
             self.injected += 1
             return True
+        self.touch_failure = (
+            f"系统触控提交失败（{touch.last_error}）"
+            if touch.last_error is not None
+            else "触点与上次画面不同步"
+        )
+        # Validation can fail before reaching Windows. Cancel at the original pixel positions.
+        touch.close()
         return False
 
     # ---- 鼠标 ----
@@ -242,25 +279,32 @@ class SendInputInjector:
 
     # ---- 键盘 ----
     def _key(self, event: protocol.InputEvent) -> bool:
-        flags = 0
-        scan = 0
-        vk = 0
-
-        if self.use_scan_codes and event.scan_code:
-            scan = event.scan_code & 0xFF
-            flags |= KEYEVENTF_SCANCODE
-        else:
-            vk = event.key_code & 0xFF
-
-        if event.extra.get("extended"):
+        extended = bool(event.extra.get("extended"))
+        key = event.key_code, extended
+        scan = event.scan_code & 0xFF if self.use_scan_codes else 0
+        if self.mobile_keys and self.use_scan_codes and not scan:
+            # Retain the down mapping even if the foreground layout changes before key-up.
+            if event.pressed and key not in self._mobile_down:
+                self._mobile_down[key] = _mobile_scan(*key)
+            scan, extended = self._mobile_down.get(key, (0, extended))
+        flags = KEYEVENTF_SCANCODE if scan else 0
+        if extended:
             flags |= KEYEVENTF_EXTENDEDKEY
         if not event.pressed:
             flags |= KEYEVENTF_KEYUP
-
         item = _INPUT()
         item.type = INPUT_KEYBOARD
-        item.union.ki = _KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
-        return self._send(item)
+        item.union.ki = _KEYBDINPUT(
+            wVk=0 if scan else event.key_code & 0xFF,
+            wScan=scan,
+            dwFlags=flags,
+            time=0,
+            dwExtraInfo=0,
+        )
+        sent = self._send(item)
+        if sent and not event.pressed:
+            self._mobile_down.pop(key, None)
+        return sent
 
     def _text(self, event: protocol.InputEvent) -> bool:
         """按字符逐个注入：非 ASCII 用 ``SendInput`` 的 VK_PACKET 通道。"""

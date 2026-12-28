@@ -69,6 +69,13 @@ def encode_session(kind: str, **values) -> bytes:
 def _valid_mobile_frame(message: dict) -> bool:
     kind = message["kind"]
     mobile = message.get("mobile_session_v1", False)
+    video = message.get("mobile_video_v1", False)
+    if type(video) is not bool or (video and kind not in {"request", "capabilities", "ready"}):
+        return False
+    if kind == "capabilities":
+        return True
+    if video and mobile is not True:
+        return False
     if mobile is False:
         return True
     revision = message.get("revision")
@@ -99,7 +106,10 @@ def session_messages(buffer: bytearray, data: bytes) -> Iterator[dict]:
             or message.get("proto") != SESSION_PROTOCOL
             or not isinstance(message.get("kind"), str)
             or not message["kind"].strip()
-            or (message["kind"] in {"request", "ready"} and not _valid_mobile_frame(message))
+            or (
+                (message["kind"] in {"request", "ready"} or "mobile_video_v1" in message)
+                and not _valid_mobile_frame(message)
+            )
         ):
             raise ValueError("会话协议不匹配")
         yield message

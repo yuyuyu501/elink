@@ -26,6 +26,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from backend.logging.logger import get_logger, setup_logging
 
 from . import __version__, icons
+from .discovery import load_device_id
 from .error_report import install_recent_logs, save_error
 from .paths import APP_NAME, data_dir, ensure_dirs, log_file, resource_dir
 from .theme import apply_theme
@@ -123,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     try:
-        window = MainWindow(root)
+        window = MainWindow(root, instance_id=load_device_id(root))
     except Exception as exc:  # 启动期异常必须让用户看到，而不是静默退出
         save_error(exc, context={"stage": "startup"})
         logger.exception("界面启动失败")

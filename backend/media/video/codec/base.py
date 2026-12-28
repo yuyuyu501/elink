@@ -395,8 +395,8 @@ class FfmpegEncoderBase(BaseEncoder):
             "-bf",
             str(cfg.max_b_frames),
         ]
-        if self.codec == "h264" and cfg.h264_baseline_31:
-            args += ["-profile:v", "baseline", "-level:v", "3.1"]
+        if self.codec == "h264" and cfg.baseline_level:
+            args += ["-profile:v", "baseline", "-level:v", cfg.baseline_level]
         if self.preset_supported:
             args += ["-preset", "veryfast" if "_qsv" in self.name else cfg.preset]
         if self.tune:
@@ -725,26 +725,36 @@ class FfmpegDecoderBase(BaseDecoder):
         super().__init__(stream)
         self.config = config or VideoEncodeConfig()
         self._proc: subprocess.Popen[bytes] | None = None
-        self._frames: "queue.Queue[Frame]" = queue.Queue(maxsize=1 if self.config.realtime else 0)
         self._pts_lock = threading.Lock()
-        self._pending_pts: deque[tuple[int, float]] = deque()
         self._output_ready = threading.Condition(self._pts_lock)
-        self._aborted = False
         self._max_pending_frames = 4
         self._reader: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_tail: deque[str] = deque(maxlen=40)
-        self._reader_error: str | None = None
         self._frame_size = 0
         self._timebase = Timebase.mpegts()
         self.output_callback = None
+        self._reset_output()
+
+    def _reset_output(self) -> None:
+        self._frames: queue.Queue[Frame] = queue.Queue(maxsize=1 if self.config.realtime else 0)
+        self._pending_pts: deque[tuple[int, float]] = deque()
+        self._aborted = self._reader_done = False
+        self._reader_error: str | None = None
         self.output_wait_ms: deque[float] = deque(maxlen=4096)
         self._discard_before_pts = None
 
     def open(self) -> None:
+        if self._proc is not None or any(
+            thread is not None and thread.is_alive()
+            for thread in (self._reader, self._stderr_thread)
+        ):
+            raise CodecOpenError("上一轮解码尚未结束")
         width, height = self.stream.width, self.stream.height
         if width <= 0 or height <= 0:
             raise CodecOpenError(f"解码器缺少有效分辨率: {width}x{height}")
+        with self._output_ready:
+            self._reset_output()
         self._frame_size = width * height * 4
         self._timebase = Timebase.mpegts()
 
@@ -824,26 +834,30 @@ class FfmpegDecoderBase(BaseDecoder):
         self._opened = True
 
     def decode(self, packet: Packet) -> list[Frame]:
-        if self._proc is None or self._proc.stdin is None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
             raise DecodeError("解码器尚未打开")
-        if self._reader_error:
-            raise DecodeError(self._reader_error, detail=self._stderr_text())
 
         with self._output_ready:
-            if self.config.realtime and len(self._pending_pts) >= self._max_pending_frames:
-                ready = self._output_ready.wait_for(
-                    lambda: len(self._pending_pts) < self._max_pending_frames
-                    or self._aborted
-                    or self._reader_error,
-                    timeout=5,
+            if self.config.realtime and not self._output_ready.wait_for(
+                lambda: len(self._pending_pts) < self._max_pending_frames
+                or self._aborted
+                or self._reader_done
+                or proc is not self._proc,
+                timeout=5,
+            ):
+                raise DecodeError("解码输出停滞", detail=self._stderr_text())
+            if self._aborted or proc is not self._proc:
+                raise DecodeError("解码已停止")
+            if self._reader_error or self._reader_done:
+                raise DecodeError(
+                    self._reader_error or "解码输出已结束", detail=self._stderr_text()
                 )
-                if not ready or self._aborted or self._reader_error:
-                    raise DecodeError("解码输出停滞或已停止", detail=self._stderr_text())
             self._pending_pts.append((packet.pts or 0, time.perf_counter()))
 
         try:
-            write_all(self._proc.stdin, bytes(packet.data))
-        except (BrokenPipeError, OSError) as exc:
+            write_all(proc.stdin, bytes(packet.data))
+        except (OSError, ValueError) as exc:
             raise DecodeError(
                 "解码进程异常退出", detail=f"{exc}; stderr: {self._stderr_text()}"
             ) from exc
@@ -883,6 +897,9 @@ class FfmpegDecoderBase(BaseDecoder):
     def close(self) -> None:
         proc = self._proc
         if proc is not None:
+            with self._output_ready:
+                self._aborted = True
+                self._output_ready.notify_all()
             self._diagnostics = self.diagnostics()
             try:
                 if proc.stdin and not proc.stdin.closed:
@@ -944,11 +961,15 @@ class FfmpegDecoderBase(BaseDecoder):
             while True:
                 size = stdout.readinto(memoryview(buf)[offset:])
                 if not size:
+                    if offset and not self._aborted:
+                        raise EOFError(f"解码输出帧不完整: {offset}/{self._frame_size} 字节")
                     break
                 offset += size
                 if offset == self._frame_size:
-                    frame = self._build_frame(bytes(buf))
                     offset = 0
+                    if self._aborted:
+                        continue
+                    frame = self._build_frame(bytes(buf))
                     if (
                         self._discard_before_pts is not None
                         and frame.pts < self._discard_before_pts
@@ -967,9 +988,12 @@ class FfmpegDecoderBase(BaseDecoder):
                                 except queue.Empty:
                                     pass
         except Exception as exc:
-            self._reader_error = f"读取解码输出失败: {exc}"
-            logger.exception("%s 解码输出读取失败", self.name)
+            if not self._aborted:
+                self._reader_error = f"读取解码输出失败: {exc}"
+                logger.exception("%s 解码输出读取失败", self.name)
+        finally:
             with self._output_ready:
+                self._reader_done = True
                 self._output_ready.notify_all()
 
     def _stderr_loop(self) -> None:

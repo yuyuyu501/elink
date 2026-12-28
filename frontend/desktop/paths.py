@@ -52,6 +52,11 @@ def settings_file() -> Path:
     return data_dir() / "config" / "desktop.json"
 
 
+def device_id_file(root: Path) -> Path:
+    """与单实例锁共用用户数据目录，不跟随程序或版本目录。"""
+    return root / "config" / "device_id.txt"
+
+
 def log_file() -> Path:
     return data_dir() / "logs" / "desktop.log"
 

@@ -14,7 +14,7 @@ from pathlib import Path
 from backend.errors.base import ElinkError, ErrorCode
 from backend.logging.logger import get_logger
 from backend.media.frame import Frame, PixelFormat
-from backend.media.video.filter.pixel_format import bgra_to_rgb
+from backend.media.video.filter.pixel_format import rgb_bytes
 
 logger = get_logger(__name__)
 
@@ -92,18 +92,9 @@ class ImageSinkRenderer:
 
     @staticmethod
     def _to_rgb(frame: Frame) -> bytes:
-        data = bytes(frame.data)
-        if frame.pixel_format is PixelFormat.RGB:
-            return data
-        if frame.pixel_format is PixelFormat.BGRA:
-            return bgra_to_rgb(data, frame.width, frame.height)
-        if frame.pixel_format is PixelFormat.RGBA:
-            out = bytearray(frame.width * frame.height * 3)
-            out[0::3] = data[0::4]
-            out[1::3] = data[1::4]
-            out[2::3] = data[2::4]
-            return bytes(out)
-        raise RenderError(f"渲染端不支持的像素格式: {frame.pixel_format}")
+        if frame.pixel_format not in (PixelFormat.RGB, PixelFormat.BGRA, PixelFormat.RGBA):
+            raise RenderError(f"渲染端不支持的像素格式: {frame.pixel_format}")
+        return rgb_bytes(frame)
 
     def __enter__(self) -> "ImageSinkRenderer":
         self.open()

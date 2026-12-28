@@ -11,6 +11,7 @@ import av
 from backend.config.schema import VideoEncodeConfig
 from backend.errors.codec import CodecOpenError, DecodeError
 from backend.media.frame import Frame, FrameDomain
+from backend.media.packet import split_annexb
 from backend.media.timebase import Timebase
 
 from .base import BaseDecoder, BaseEncoder
@@ -21,9 +22,7 @@ class InprocessDecoder(BaseDecoder):
         super().__init__(stream)
         self.config = config or VideoEncodeConfig()
         self.codec = stream.codec.value
-        self.name = implementation or (
-            self.codec if self.codec in ("h264", "hevc") else f"{self.codec}_pyav"
-        )
+        self.name = implementation or self.codec
         self.hardware = implementation is not None
         self.implementation = implementation
         self._dimensions = (stream.width, stream.height)
@@ -47,6 +46,11 @@ class InprocessDecoder(BaseDecoder):
                 context.options = {"surfaces": "8", "delay": "0", "deint": "weave"}
             context.flags |= 0x80000
             context.open()
+            # 同一会话内硬解变更尺寸也会打开上下文，不打断该轮的计时。
+            if not self._opened:
+                self.decode_ms = deque(maxlen=4096)
+                self.convert_ms = deque(maxlen=4096)
+                self._dimensions = (self.stream.width, self.stream.height)
             self._context = context
             self._opened = True
         except Exception as exc:
@@ -182,8 +186,8 @@ class InprocessEncoder(BaseEncoder):
             rate = max(300000, round(2 * self.target_bitrate / float(context.framerate)))
             options = {"maxrate": str(self.target_bitrate), "bufsize": str(rate)}
             if self.codec == "h264":
-                if self.config.h264_baseline_31:
-                    options.update(profile="baseline", level="3.1")
+                if self.config.baseline_level:
+                    options.update(profile="baseline", level=self.config.baseline_level)
                 else:
                     options.update(profile="high", level="5.2")
             if self.name.endswith("_nvenc"):
@@ -354,7 +358,7 @@ class InprocessEncoder(BaseEncoder):
             self._delegate.force_keyframe = self.force_keyframe
             self._delegate.target_bitrate = self.target_bitrate
             self.force_keyframe = False
-            return self._delegate.encode(frame)
+            return self._check_mobile_packets(self._delegate.encode(frame))
         started = time.perf_counter()
         image = self._reformatter.reformat(
             frame.to_av(),
@@ -394,7 +398,38 @@ class InprocessEncoder(BaseEncoder):
         started = time.perf_counter()
         packets = self._context.encode(image)
         self.codec_ms = (time.perf_counter() - started) * 1000
-        return self._packets(packets)
+        return self._check_mobile_packets(self._packets(packets))
+
+    def _check_mobile_packets(self, result):
+        if self.config.mobile_video and self.codec in ("hevc", "av1"):
+            from .framing import av1_keyframe, av1_obus
+
+            for packet in result:
+                if not packet.keyframe:
+                    continue
+                if self.codec == "hevc":
+                    nals = {((n[0] >> 1) & 63): n for n in split_annexb(packet.data) if len(n) >= 2}
+                    if not {32, 33, 34} <= nals.keys() or not any(16 <= k <= 21 for k in nals):
+                        raise RuntimeError("移动 H.265 关键帧缺少参数集或随机访问帧")
+                    if len(nals[33]) < 4 or nals[33][3] & 31 != 1:
+                        raise RuntimeError("移动 H.265 仅支持 Main")
+                else:
+                    header = next((body for kind, body in av1_obus(packet.data) if kind == 1), None)
+                    if not header or header[0] >> 5 or not av1_keyframe(packet.data):
+                        raise RuntimeError("移动 AV1 缺少 Main 序列头或关键帧")
+        elif self.config.mobile_avc_level:
+            for packet in result:
+                if not packet.keyframe:
+                    continue
+                # Do not commit a replacement that silently selected High or exceeded the negotiated level.
+                headers = [nal for nal in split_annexb(packet.data) if nal[0] & 31 == 7]
+                if not headers or any(len(header) < 4 for header in headers):
+                    raise RuntimeError("移动 H.264 关键帧缺少 SPS")
+                for header in headers:
+                    profile, flags, level = header[1:4]
+                    if profile != 66 or not flags & 0x40 or level > self.config.mobile_avc_level:
+                        raise RuntimeError("编码器未遵守移动 H.264 协商参数")
+        return result
 
     def _packets(self, packets):
         from backend.media.packet import Packet

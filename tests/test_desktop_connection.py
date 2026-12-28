@@ -17,10 +17,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QObject, QTimer, Signal
-from PySide6.QtNetwork import QAbstractSocket, QNetworkProxy, QNetworkProxyFactory, QTcpSocket
+from PySide6.QtNetwork import (
+    QAbstractSocket,
+    QHostAddress,
+    QNetworkProxy,
+    QNetworkProxyFactory,
+    QTcpSocket,
+)
 from PySide6.QtWidgets import QApplication
 
 from backend.platform import Platform, PlatformInfo
+from frontend.desktop import discovery, paths
 from frontend.desktop import settings as user_settings
 from frontend.desktop.connection import PROTOCOL, DesktopConnection, picture_settings
 from frontend.desktop.service import HostSettings, ViewerSettings
@@ -199,6 +206,38 @@ class ConnectionTests(unittest.TestCase):
         self.assertFalse(self.errors)
         self.assertEqual(old[0].read_bytes(), b"corrupt legacy permissions")
         self.assertFalse(old[1].exists())
+
+    def test_fixed_identity_survives_reconnect_without_reusing_session_or_expanding_access(self):
+        viewer_root = self.root / "viewer"
+        paths.ensure_dirs(viewer_root)
+        with patch.object(discovery, "_machine_id", return_value="a" * 16):
+            self.viewer.identity = discovery.load_device_id(viewer_root)
+        self.choice, self.remember = "view", True
+        self.connect(False)
+        first = self.prompts[0]
+        self.assertEqual(first.visitor, self.viewer.identity)
+        self.assertEqual(first.session, self.viewer._session_id)
+        self.hangup()
+        with patch.object(discovery, "_machine_id", side_effect=AssertionError):
+            self.viewer.identity = discovery.load_device_id(viewer_root)
+        # Keep TCP on loopback but report a different peer address on the next connection.
+        with patch.object(QTcpSocket, "peerAddress", return_value=QHostAddress("192.0.2.7")):
+            self.connect(False)
+        self.assertEqual(self.host._connection_context["peer"], "192.0.2.7")
+        self.assertEqual(self.host._visitor, first.visitor)
+        self.assertNotEqual(self.viewer._session_id, first.session)
+        self.assertEqual(self.host._session_id, self.viewer._session_id)
+        self.assertEqual(self.prompts, [first])
+        self.assertFalse(self.host_media.inject)
+        self.hangup()
+        self.assertTrue(self.pending_request(True).control)
+        self.hangup()
+        self.viewer.identity = first.visitor + "b" * 16
+        self.assertEqual(self.pending_request(False).visitor, self.viewer.identity)
+        self.hangup()
+        self.assertTrue(self.host.clear_share_allowlist())
+        self.viewer.identity = discovery.load_device_id(viewer_root)
+        self.assertEqual(self.pending_request(False).visitor, first.visitor)
 
     def test_watch_grant_prompts_for_control_and_control_does_not_expand_watch_requests(self):
         self.choice, self.remember = "view", True
@@ -1028,7 +1067,12 @@ class CodecConnectionTests(unittest.TestCase):
         with patch(f"{__name__}.Media", CapableMedia):
             ConnectionTests.setUp(self)
 
-    def mobile_request(self, kind="request", *, legacy=None):
+    def mobile_request(self, kind="request", *, legacy=None, touch_available=False):
+        probe = self.enterContext(
+            patch.object(
+                self.host_media, "mobile_touch_available", create=True, return_value=touch_available
+            )
+        )
         path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
         samples = json.loads(path.read_text(encoding="utf-8"))["mobile"]
         self.host.identity = "aaaaaaaa"
@@ -1052,14 +1096,42 @@ class CodecConnectionTests(unittest.TestCase):
         oversized = dict(samples["select"]["picture"], fps=60)
         with self.assertRaises(ValueError):
             self.host._message(dict(samples["select"], picture=oversized))
-        self.host._message(samples["select"])
+        if kind == "video_request":
+            caps = next(
+                call.kwargs for call in sent.call_args_list if call.args[0] == "capabilities"
+            )
+            self.assertTrue(caps["mobile_video_v1"])
+            self.assertEqual(
+                list(caps["mobile_formats"]), samples["video_capabilities"]["mobile_formats"]
+            )
+            self.assertFalse(caps["live_settings"])
+            self.host._message(samples["video_select"])
+        elif kind == "high_request":
+            capability = next(
+                call.kwargs for call in sent.call_args_list if call.args[0] == "capabilities"
+            )
+            self.assertEqual(
+                capability["mobile_avc_levels"], samples["high_capabilities"]["mobile_avc_levels"]
+            )
+            with self.assertRaises(ValueError):
+                self.host._message(dict(samples["high_select"], mobile_avc_level=53))
+            self.host._message(samples["high_select"])
+        else:
+            self.host._message(samples["select"])
         wait_until(lambda: any(call.args[0] == "ready" for call in sent.call_args_list))
         ready = next(call.kwargs for call in sent.call_args_list if call.args[0] == "ready")
         self.assertTrue(ready["mobile_session_v1"])
+        requested_touch = request.get("mobile_touch_v1", False) and ready["control"]
+        self.assertEqual(ready["mobile_touch_v1"], requested_touch and touch_available)
+        self.assertEqual(probe.called, requested_touch)
         self.assertEqual(ready["text_input"], ready["control"])
         self.assertFalse(ready["live_settings"])
         settings = self.host_media.starts[-1]
         self.assertTrue(settings.mobile_session)
+        self.assertEqual(settings.mobile_avc_level, ready.get("mobile_avc_level", 31))
+        self.assertEqual(
+            ready.get("mobile_avc_level"), 52 if kind in ("high_request", "video_request") else None
+        )
         self.assertEqual(settings.mobile_audio, samples[kind].get("mobile_audio_v1", False))
         self.assertFalse(
             settings.allow_inject or settings.clipboard_enabled or settings.gamepad_enabled
@@ -1080,6 +1152,159 @@ class CodecConnectionTests(unittest.TestCase):
         self.assertEqual(self.host.phase, "active")
         return samples, ready["control"]
 
+    def video_request(self):
+        media = self.host_media
+        media.mobile_picture = lambda p: p
+        media.capture_backends = ("auto", "dxgi", "wgc")
+        media.actual_capture = "wgc"
+        self.enterContext(patch.object(media, "update_live", create=True))
+        self.enterContext(patch.object(media, "confirm_mobile_video", create=True))
+        samples, _ = self.mobile_request("video_request")
+        self.assertEqual(media.starts[-1].mobile_video_revision, 1)
+        self.assertTrue(media.validations[-1][3]["mobile_video_v1"])
+        return samples
+
+    def test_mobile_video_update_checks_same_format_sequence_and_capture(self):
+        samples = self.video_request()
+        msg = samples["video_change"]
+        media = self.host_media
+        self.host._message(dict(msg, revision=0))
+        self.host._message(dict(msg, seq=True))
+        media.update_live.assert_not_called()
+        self.host._message(msg)
+        self.host._message(msg)
+        media.update_live.assert_called_once_with(
+            1, msg["picture"], msg["selection"], capture_backend="dxgi"
+        )
+        media.actual_capture = "dxgi"
+        self.host._live_updated(1, "")
+        self.host._message(msg)
+        self.assertEqual(self.host.phase, "active")
+        media.confirm_mobile_video.assert_called_once_with(1, 1)
+        reply = self.host._send.call_args.kwargs
+        for key in ("picture", "selection", "capture_backend", "capture_actual", "seq", "message"):
+            self.assertEqual(reply[key], samples["video_applied"][key])
+        for n, invalid in enumerate(
+            (
+                dict(capture_backend="gdi"),
+                dict(selection=samples["av1_select"]["selection"]),
+                dict(selection=dict(msg["selection"], encoder="h264_qsv")),
+            ),
+            2,
+        ):
+            self.host._message(dict(msg, seq=n, **invalid))
+            self.assertTrue(self.host._send.call_args.kwargs["message"])
+        media.update_live.assert_called_once()
+        self.assertEqual(len(media.starts), 1)
+
+    def test_mobile_video_preflight_failure_retains_stream_and_next_revision(self):
+        samples = self.video_request()
+        media = self.host_media
+        media.validation_failure = ("encoder", "av1_nvenc")
+        self.host._message(samples["av1_select"])
+        wait_until(lambda: self.host.phase == "active")
+        self.assertEqual(self.host._send.call_args.args[0], "candidate_failed")
+        self.assertEqual(self.host._selection, samples["video_select"]["selection"])
+        self.assertEqual(self.host._mobile_level, 52)
+        self.assertTrue(media.running and media.inject)
+        media.confirm_mobile_video.assert_called_once_with(2, 0)
+        self.host._message(samples["video_stopped"])
+        self.host._message(dict(samples["picture_change"], revision=2))
+        media.update_live.assert_called_once()
+        self.assertEqual(len(media.starts), 1)
+
+    def test_mobile_video_media_failure_rolls_back_once_without_regaining_control(self):
+        samples = self.video_request()
+        host, media = self.host, self.host_media
+        host._message(samples["av1_select"])
+        wait_until(lambda: host.phase == "updating")
+        self.assertFalse(media.inject)
+        host._message(dict(samples["video_stopped"], revision=1))
+        host._message(dict(samples["video_stopped"], kind="mode", control=True))
+        self.assertFalse(media.inject)
+        self.assertEqual(len(media.starts), 1)
+        host._message(dict(samples["video_stopped"], kind="mode", control=False))
+        host._message(samples["video_stopped"])
+        wait_until(lambda: len(media.starts) == 2 and host._ready_sent)
+        self.assertEqual(media.starts[-1].mobile_avc_level, 0)
+        self.assertFalse(host._send.call_args.kwargs["control"])
+        self.assertNotIn("mobile_avc_level", host._send.call_args.kwargs)
+        host._message(samples["video_media_failed"])
+        wait_until(lambda: host._send.call_args.args[0] == "candidate_failed")
+        host._message(dict(samples["video_restore"], revision=4))
+        self.assertEqual(len(media.starts), 2)
+        host._message(samples["video_restore"])
+        wait_until(lambda: len(media.starts) == 3 and host._ready_sent)
+        host._message(samples["video_restore"])
+        self.assertEqual(media.starts[-1].mobile_avc_level, 52)
+        self.assertEqual(host._selection, samples["video_select"]["selection"])
+        self.assertEqual(host._revision, 3)
+        self.assertTrue(host._send.call_args.kwargs["rollback"])
+        with patch.object(media, "receive_rtc", create=True):
+            host._message(
+                dict(
+                    samples["active"],
+                    revision=3,
+                    kind="rtc",
+                    description={"type": "answer", "sdp": "v=0"},
+                )
+            )
+        host._message(dict(samples["active"], revision=3))
+        self.assertFalse(media.inject)
+        self.assertEqual(host.phase, "active")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_mobile_video_rejects_false_declarations_and_cross_format_level(self):
+        samples = self.video_request()
+        msg = samples["hevc_select"]
+        for invalid in (
+            dict(mobile_avc_level=31),
+            dict(capabilities=samples["video_select"]["capabilities"]),
+            dict(selection=dict(msg["selection"], decoder="hevc")),
+            dict(selection=dict(msg["selection"], encoder="hevc_qsv")),
+        ):
+            with self.assertRaises(ValueError):
+                self.host._message(dict(msg, **invalid))
+        self.assertEqual(self.host.phase, "active")
+        self.host._message(msg)
+        wait_until(lambda: self.host.phase == "updating")
+        self.host._message(samples["video_stopped"])
+        wait_until(lambda: self.host.phase == "preparing" and self.host._ready_sent)
+        self.assertEqual(
+            self.host._send.call_args.kwargs["selection"], samples["hevc_ready"]["selection"]
+        )
+
+    def test_high_mobile_live_updates_ignore_stale_replies_and_preserve_last_success(self):
+        from frontend.desktop.service import mobile_dimensions
+
+        self.enterContext(
+            patch.object(self.host_media, "mobile_picture", side_effect=lambda p: p, create=True)
+        )
+        update = self.enterContext(patch.object(self.host_media, "update_live", create=True))
+        samples, _ = self.mobile_request("high_request")
+        self.assertEqual(self.host_media.validations[-1][3]["mobile_avc_level"], 52)
+        self.assertEqual(mobile_dimensions(3840, 2160, (0, 0, 1920, 1080)), (1920, 1080))
+        self.assertEqual(mobile_dimensions(1920, 1080, (0, 0, 1440, 2560)), (608, 1080))
+        self.host._message(dict(samples["high_change"], revision=0))
+        update.assert_not_called()
+        self.host._message(samples["high_change"])
+        self.host._message(samples["high_change"])
+        self.host._live_updated(0, "")
+        self.assertEqual(self.host.phase, "updating")
+        self.host._live_updated(1, "")
+        self.assertEqual(self.host._picture, samples["high_applied"]["picture"])
+        self.host._message(samples["over_limit"])
+        self.assertEqual(self.host._send.call_args.args[0], "mobile_applied")
+        self.assertTrue(self.host._send.call_args.kwargs["message"])
+        self.assertEqual(self.host._send.call_args.kwargs["seq"], 2)
+        self.host._message(samples["high_change"])
+        update.assert_called_once()
+        self.host._message(dict(samples["picture_change"], seq=3))
+        self.host._live_updated(1, "backend error")
+        self.assertEqual(self.host._picture, samples["high_applied"]["picture"])
+        self.assertEqual(self.host.phase, "active")
+        self.assertFalse(_merge(HostSettings, {"mobile_avc_level": 52}).mobile_avc_level)
+
     def test_mobile_request_requires_the_selected_host_and_a_distinct_sender(self):
         path = Path(__file__).resolve().parents[1] / "protocol/fixtures/v1.json"
         request = json.loads(path.read_text(encoding="utf-8"))["mobile"]["request"]
@@ -1092,6 +1317,10 @@ class CodecConnectionTests(unittest.TestCase):
             ):
                 self.host._message({**request, **changes})
             self.assertFalse(self.host._share_allowed or self.host_media.starts)
+
+    def test_mobile_touch_is_only_advertised_after_control_and_adapter_confirmation(self):
+        _, control = self.mobile_request(touch_available=True)
+        self.assertTrue(control and self.host_media.starts[-1].mobile_touch)
 
     def test_mobile_viewer_cannot_automatically_gain_control(self):
         _, control = self.mobile_request("watch", legacy=True)
@@ -1144,6 +1373,43 @@ class CodecConnectionTests(unittest.TestCase):
         self.assertEqual(self.viewer_media.starts[0].decoder, "h264_qsv")
         self.assertEqual(self.host._selection, self.viewer._selection)
         self.assertTrue(self.viewer._codec_enabled)
+
+    def test_av1_legacy_spelling_is_echoed_only_for_that_selection_and_rollback(self):
+        self.connect()
+        picture = dict(self.applied[-1])
+        av1 = dict(picture, codec="av1", encoder="av1_nvenc", decoder="av1")
+        send = self.viewer._send
+
+        def legacy_select(kind, **values):
+            if kind == "select" and values["selection"]["codec"] == "av1":
+                for field in ("selection", "preference"):
+                    values[field] = dict(values[field], decoder="av1_pyav")
+                values["capabilities"] = {
+                    "decoders": {"av1_pyav": {"codec": "av1", "state": "available"}}
+                }
+            send(kind, **values)
+
+        with patch.object(self.host, "_send", wraps=self.host._send) as replies:
+            with patch.object(self.viewer, "_send", side_effect=legacy_select):
+                self.viewer.configure(av1)
+                wait_until(lambda: len(self.applied) == 2 and self.host.phase == "active")
+            self.assertEqual(self.host._selection["decoder"], "av1")
+            self.assertEqual(self.viewer_media.starts[-1].decoder, "av1")
+            self.host_media.validation_failure = ("encoder", "libx265")
+            self.viewer.configure(dict(picture, codec="hevc", encoder="libx265", decoder="hevc"))
+            wait_until(lambda: len(self.applied) == 3 and self.host.phase == "active")
+            self.viewer.configure(dict(picture, codec="h264", decoder="h264"))
+            wait_until(lambda: len(self.applied) == 4 and self.host.phase == "active")
+            self.viewer.configure(av1)
+            wait_until(lambda: len(self.applied) == 5 and self.host.phase == "active")
+            self.assertEqual(
+                [
+                    call.kwargs["selection"]["decoder"]
+                    for call in replies.call_args_list
+                    if call.args[0] == "ready"
+                ],
+                ["av1_pyav", "av1_pyav", "h264", "av1"],
+            )
 
     def test_explicit_format_and_backends_apply_then_save(self):
         self.connect()

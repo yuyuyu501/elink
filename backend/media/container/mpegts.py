@@ -182,6 +182,9 @@ class MpegTsMuxer(Muxer):
             )
 
         audio = self.audio_stream or next((s for s in streams if s.codec == CodecId.AAC), None)
+        self._continuity.clear()
+        self._bytes_written = 0
+        self._last_psi_pts = self._last_pcr = None
         self.streams = [video, audio] if audio else [video]
         self._stream_type = stream_type
         self._write_psi()
@@ -343,6 +346,10 @@ class MpegTsDemuxer(Demuxer):
 
     def __init__(self, source: BinaryIO) -> None:
         super().__init__(source)
+        self._reset_stream()
+
+    def _reset_stream(self) -> None:
+        self._streams.clear()
         self._buffer = bytearray()
         self._pmt_pid: int | None = None
         self._elementary: dict[int, int] = {}
@@ -355,7 +362,8 @@ class MpegTsDemuxer(Demuxer):
         self._pid_stream = {}
 
     def open(self) -> None:
-        # TS 不需要预读头部，PAT/PMT 会随流出现；这里只重置状态。
+        # 不移动调用者的文件位置；新流从自己的 PAT/PMT 和 PES 开始。
+        self._reset_stream()
         self._opened = True
 
     @property

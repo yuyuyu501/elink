@@ -1,14 +1,104 @@
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from frontend.desktop import settings
+from frontend.desktop import paths, settings, startup
 from frontend.desktop.service import ViewerSettings, _host_config
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.reg = MagicMock(KEY_QUERY_VALUE=1, KEY_SET_VALUE=2, REG_SZ=1)
+        self.enterContext(patch.object(startup, "_winreg", return_value=self.reg))
+        self.value = None
+
+        def query(key, name):
+            self.assertEqual(name, "Elink")
+            if self.value is None:
+                raise FileNotFoundError
+            return self.value, self.reg.REG_SZ
+
+        def write(key, name, reserved, kind, value):
+            self.assertEqual((name, kind), ("Elink", self.reg.REG_SZ))
+            self.value = value
+
+        def delete(key, name):
+            self.assertEqual(name, "Elink")
+            self.value = None
+
+        self.reg.QueryValueEx.side_effect = query
+        self.reg.SetValueEx.side_effect = write
+        self.reg.DeleteValue.side_effect = delete
+
+    def test_enable_disable_and_repeated_disable_are_verified_separately(self):
+        for enabled in (True, False, False):
+            result = startup.set_enabled(enabled)
+            self.assertTrue(result.success)
+            self.assertIs(result.enabled, enabled)
+            self.assertEqual(self.value, startup.startup_command() if enabled else None)
+            self.assertIs(startup.is_enabled(), enabled)
+        self.reg.SetValueEx.assert_called_once()
+        self.reg.DeleteValue.assert_called_once()
+        for op in (self.reg.OpenKey, self.reg.CreateKeyEx):
+            for call in op.call_args_list:
+                self.assertEqual(call.args[:2], (self.reg.HKEY_CURRENT_USER, startup.RUN_KEY))
+
+    def test_disabling_with_no_run_key_does_not_create_it(self):
+        self.reg.OpenKey.side_effect = FileNotFoundError
+        result = startup.set_enabled(False)
+        self.reg.CreateKeyEx.assert_not_called()
+        self.assertTrue(result.success)
+        self.assertIs(result.enabled, False)
+
+    def test_other_installation_is_never_overwritten_or_removed(self):
+        self.value = r'"D:\Other\Elink.exe" --ui'
+        for enabled in (True, False):
+            result = startup.set_enabled(enabled)
+            self.assertFalse(result.success)
+            self.assertIs(result.enabled, False)
+            self.assertIn("其他", result.error)
+        self.reg.SetValueEx.assert_not_called()
+        self.reg.DeleteValue.assert_not_called()
+
+    def test_denied_and_ignored_changes_return_the_actual_state(self):
+        self.value = startup.startup_command().swapcase()
+        self.reg.DeleteValue.side_effect = PermissionError
+        denied = startup.set_enabled(False)
+        self.assertFalse(denied.success)
+        self.assertIs(denied.enabled, True)
+        self.assertIn("权限", denied.error)
+        self.reg.DeleteValue.side_effect = None
+        ignored = startup.set_enabled(False)
+        self.assertFalse(ignored.success)
+        self.assertIs(ignored.enabled, True)
+        self.assertNotIn("权限", ignored.error)
+        self.value = None
+        self.reg.SetValueEx.side_effect = OSError
+        failed = startup.set_enabled(True)
+        self.assertFalse(failed.success)
+        self.assertIs(failed.enabled, False)
+
+    def test_failed_read_never_means_disabled_or_permits_a_blind_write(self):
+        self.reg.QueryValueEx.side_effect = PermissionError
+        self.assertIsNone(startup.is_enabled())
+        for enabled in (True, False):
+            result = startup.set_enabled(enabled)
+            self.assertFalse(result.success)
+            self.assertIsNone(result.enabled)
+        self.reg.SetValueEx.assert_not_called()
+        self.reg.DeleteValue.assert_not_called()
+        self.reg.QueryValueEx.side_effect = [(startup.startup_command(), 1), OSError()]
+        result = startup.set_enabled(False)
+        self.reg.DeleteValue.assert_called_once()
+        self.assertFalse(result.success)
+        self.assertIsNone(result.enabled)
+        self.assertIn("读取", result.error)
 
 
 class ShareAllowlistTests(unittest.TestCase):
@@ -16,6 +106,21 @@ class ShareAllowlistTests(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(settings, "data_dir", return_value=self.root))
         self.path = self.root / "config" / "share_allowlist.json"
+
+    def test_preferences_and_clear_do_not_replace_the_persistent_device_id(self):
+        self.enterContext(patch.dict(os.environ, ELINK_DATA_DIR=str(self.root)))
+        self.assertTrue(settings.remember_share("b" * 32, "view"))
+        device = paths.device_id_file(self.root)
+        self.assertEqual(device, self.path.with_name("device_id.txt"))
+        device.write_bytes(b"a" * 16)
+        previous = self.path.read_bytes()
+        self.assertTrue(settings.save(*settings.load(), settings.UiSettings(device_name="Test")))
+        self.assertEqual(self.path.read_bytes(), previous)
+        self.assertEqual(device.read_bytes(), b"a" * 16)
+        self.assertTrue(settings.clear_share_allowlist())
+        self.assertFalse(self.path.exists())
+        self.assertEqual(device.read_bytes(), b"a" * 16)
+        self.assertEqual(settings.load_ui().device_name, "Test")
 
     def test_persist_permissions_by_full_id_and_clear_only_this_file(self):
         self.assertEqual(settings.load_share_allowlist(), {})
@@ -108,6 +213,26 @@ class DeviceNameSettingsTests(unittest.TestCase):
 
 
 class DevicePictureSettingsTests(unittest.TestCase):
+    def test_mobile_format_switch_keeps_the_original_share_region_and_skips_avc_limits(self):
+        region = (1920, 0, 1280, 720)
+        host = settings.HostSettings(
+            mobile_video_revision=3,
+            mobile_session=True,
+            mobile_capture_region=region,
+            codec="av1",
+            encoder="libsvtav1",
+            transport="webrtc",
+        )
+        with patch(
+            "frontend.desktop.service._display_region",
+            side_effect=AssertionError("display index reused"),
+        ):
+            config, _ = _host_config(host)
+        self.assertEqual(config.capture.region, region)
+        self.assertTrue(config.encode.mobile_video)
+        self.assertIsNone(config.encode.baseline_level)
+        self.assertEqual(config.encode.mobile_avc_level, 0)
+
     def test_session_fields_are_not_restored_or_persisted(self):
         with (
             TemporaryDirectory() as folder,
@@ -115,9 +240,15 @@ class DevicePictureSettingsTests(unittest.TestCase):
                 settings, "settings_file", return_value=Path(folder) / "desktop.json"
             ) as path,
         ):
-            transient = {"session_token": "temporary", "motion_port": 12345}
+            transient = {
+                "session_token": "temporary",
+                "motion_port": 12345,
+                "mobile_video_revision": 5,
+            }
             path.return_value.write_text(json.dumps({"host": transient, "viewer": transient}))
             host, viewer = settings.load()
+            self.assertEqual(host.mobile_video_revision, 0)
+            host.mobile_video_revision = 7
             for item in (host, viewer):
                 self.assertEqual((item.session_token, item.motion_port), ("", 0))
                 item.session_token, item.motion_port = "current", 23456
@@ -184,6 +315,25 @@ class DevicePictureSettingsTests(unittest.TestCase):
             self.assertEqual(viewer.capture_preferences, {"a": "wgc", "b": "dxgi"})
             self.assertEqual(viewer.decoder, "hevc")
             self.assertEqual(viewer.codec_preferences["a"]["decoder"], "hevc")
+
+    def test_old_av1_decoder_preferences_are_normalized_per_device(self):
+        with (
+            TemporaryDirectory() as folder,
+            patch.object(settings, "settings_file", return_value=Path(folder) / "desktop.json"),
+        ):
+            host, viewer = settings.load()
+            viewer.decoder = "av1_pyav"
+            viewer.codec_preferences = {
+                "a": {"codec": "av1", "decoder": "av1_pyav"},
+                "b": {"codec": "av1", "decoder": "av1_cuvid"},
+            }
+            self.assertTrue(settings.save(host, viewer))
+            host, viewer = settings.load()
+            self.assertEqual(viewer.decoder, "av1")
+            self.assertEqual(viewer.codec_preferences["a"]["decoder"], "av1")
+            self.assertEqual(viewer.codec_preferences["b"]["decoder"], "av1_cuvid")
+            self.assertTrue(settings.save(host, viewer))
+            self.assertNotIn("av1_pyav", settings.settings_file().read_text(encoding="utf-8"))
 
     def test_capture_backend_round_trips_and_reaches_host_config(self):
         with (

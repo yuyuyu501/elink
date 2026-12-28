@@ -20,12 +20,15 @@ from PySide6.QtCore import QCoreApplication
 from backend.config.schema import CaptureConfig, VideoEncodeConfig
 from backend.control_channel.protocol import ControlCommand, EventType, InputEvent
 from backend.control_channel.tcp import _ControlQueue
+from backend.errors.codec import DecodeError
+from backend.media.container.mpegts import MpegTsDemuxer, MpegTsMuxer
 from backend.media.frame import Frame
 from backend.media.packet import Packet
 from backend.media.stream import StreamInfo
 from backend.media.video.codec.base import FfmpegDecoderBase
 from backend.media.video.codec.encoding.h264.libx264 import Libx264Encoder
 from backend.media.video.codec.probe import _sample_packets
+from backend.media.video.filter.framerate import FrameRateAdapter
 from backend.pipeline.receive_pipeline import ReceivePipeline
 from backend.pipeline.video_pipeline import VideoPipeline
 from frontend.desktop.service import SessionService, _QtRenderer
@@ -1376,6 +1379,230 @@ def frame(index=0):
     return Frame(
         data=bytes([index % 256, 0, 0, 255]) * (64 * 48), width=64, height=48, pts=index * 750
     )
+
+
+class PipelineRestartTests(unittest.TestCase):
+    def sender(self):
+        capture = Mock(config=CaptureConfig(fps=120))
+        capture.read.side_effect = [frame(i) for i in (1, 2, 3, 9)]
+        encoder = Mock()
+        encoder.encode.return_value = encoder.flush.return_value = []
+        return VideoPipeline(
+            capture, Mock(return_value=encoder), Mock(), filters=[FrameRateAdapter(60)]
+        )
+
+    def test_sender_restarts_with_fresh_grid_stats_and_no_pending_updates(self):
+        pipeline = self.sender()
+        encoder = pipeline.encoder_factory.return_value
+        pending = []
+
+        def flush():
+            pending.append(pipeline.request_update(dict(width=64, height=48, fps=60)))
+            return []
+
+        encoder.flush.side_effect = flush
+        first = pipeline.run(max_frames=3)
+        self.assertTrue(pending[0].cancelled())
+        second = pipeline.run(max_frames=1)
+        pipeline.capture.reconfigure.assert_not_called()
+        self.assertEqual(
+            (first.frames_captured, first.frames_encoded, first.frames_dropped), (3, 2, 1)
+        )
+        self.assertEqual(
+            (second.frames_captured, second.frames_encoded, second.frames_dropped), (1, 1, 0)
+        )
+        encoded = [call.args[0] for call in encoder.encode.call_args_list]
+        self.assertEqual(
+            [(item.data[0], item.pts) for item in encoded], [(1, 0), (3, 1500), (9, 0)]
+        )
+
+    def test_open_failure_closes_capture_and_allows_retry(self):
+        pipeline = self.sender()
+        pipeline.capture.open.side_effect = [OSError("first open"), None]
+        with self.assertRaisesRegex(OSError, "first open"):
+            pipeline.run(max_frames=1)
+        pipeline.capture.close.assert_called_once()
+        self.assertEqual(pipeline.run(max_frames=1).frames_encoded, 1)
+
+    def test_initial_stop_prevents_startup_then_can_restart(self):
+        sender = self.sender()
+        receiver = ReceivePipeline(Mock(), Mock(), Mock())
+        receiver.demuxer.read.return_value = None
+        sender.stop()
+        receiver.stop()
+        sender.run(max_frames=1)
+        receiver.run()
+        sender.capture.open.assert_not_called()
+        receiver.demuxer.open.assert_not_called()
+        self.assertEqual(sender.run(max_frames=1).frames_encoded, 1)
+        receiver.run()
+        receiver.demuxer.open.assert_called_once()
+
+    def test_live_workers_prevent_reopening(self):
+        sender = self.sender()
+        receiver = ReceivePipeline(Mock(), Mock(), Mock())
+        receiver.demuxer.read.return_value = None
+        sender.run(max_frames=1)
+        receiver.run()
+        for pipeline, worker in (
+            (sender, "_capture_thread"),
+            (receiver, "_receiver"),
+            (receiver, "_abort_thread"),
+        ):
+            with self.subTest(worker=worker), patch.object(pipeline, worker, Mock()):
+                with self.assertRaises(RuntimeError):
+                    pipeline.run()
+
+    def test_reentrant_run_fails_before_any_workers_exist(self):
+        sender = self.sender()
+        receiver = ReceivePipeline(Mock(), Mock(), Mock())
+        receiver.demuxer.read.return_value = None
+        for pipeline, source in ((sender, sender.capture), (receiver, receiver.demuxer)):
+
+            def reenter():
+                source.open.side_effect = None
+                with self.assertRaises(RuntimeError):
+                    pipeline.run()
+
+            source.open.side_effect = reenter
+            if pipeline is sender:
+                pipeline.run(max_frames=1)
+            else:
+                pipeline.run()
+            source.open.assert_called_once()
+
+    def test_stop_before_receiver_start_is_not_a_reopen_while_abort_is_pending(self):
+        release = threading.Event()
+        pipeline = ReceivePipeline(Mock(), Mock(), Mock())
+        pipeline.abort_source = lambda: release.wait(2)
+        try:
+            pipeline.stop()
+            self.assertEqual(pipeline.run().packets_read, 0)
+            pipeline.demuxer.open.assert_not_called()
+            with self.assertRaises(RuntimeError):
+                pipeline.run()
+        finally:
+            release.set()
+            pipeline._abort_thread.join(2)
+
+    def test_reopened_receiver_discards_backlog_and_late_output(self):
+        source = Mock(streams=[StreamInfo(width=64, height=48)])
+        old, new = Mock(), Mock()
+        old.decode.side_effect = DecodeError("first stream failed")
+        new.flush.return_value = []
+        renderer = Mock(spec=["open", "render", "close"])
+        pipeline = ReceivePipeline(
+            source, Mock(side_effect=[old, new]), renderer, VideoEncodeConfig(realtime=True)
+        )
+        pipeline.abort_source = Mock()
+        source.read.side_effect = [
+            Packet(data=b"old", pts=900),
+            Packet(data=b"stale", pts=1800),
+            None,
+        ]
+        with self.assertRaisesRegex(DecodeError, "first stream failed"):
+            pipeline.run()
+        failed = pipeline.stats
+
+        def decode(packet):
+            old.output_callback(frame(7))
+            new.output_callback(frame(2))
+            self.assertEqual(packet.data, b"new")
+            return []
+
+        source.read.side_effect = [Packet(data=b"new", pts=1500), None]
+        new.decode.side_effect = decode
+        stats = pipeline.run()
+        self.assertEqual(failed.first_pts, 900)
+        self.assertEqual((stats.first_pts, stats.last_pts), (1500, 1500))
+        self.assertEqual((stats.packets_read, stats.frames_rendered), (1, 1))
+        renderer.render.assert_called_once_with(frame(2))
+        self.assertEqual(pipeline.abort_source.call_count, 2)
+
+    def test_reused_ts_demuxer_and_decoder_read_second_stream_from_its_own_start(self):
+        from backend.media.video.codec.inprocess import InprocessDecoder
+
+        stream = StreamInfo(width=320, height=240, framerate=30)
+        data = io.BytesIO()
+        muxer = MpegTsMuxer(data)
+        muxer.open([stream])
+        muxer.write(_sample_packets("h264")[0])
+        muxer.close()
+        decoder = InprocessDecoder(stream)
+        pipeline = ReceivePipeline(
+            MpegTsDemuxer(data), lambda *_: decoder, Mock(), VideoEncodeConfig(realtime=True)
+        )
+        data.seek(0)
+        first = pipeline.run()
+        data.seek(0)
+        second = pipeline.run()
+        self.assertEqual((first.frames_rendered, second.frames_rendered), (1, 1))
+        for key in ("decode_call_ms", "pixel_convert_ms"):
+            self.assertIsNot(first.extra[key], second.extra[key])
+        self.assertEqual(len(first.extra["pixel_convert_ms"]), 1)
+
+    def test_reopened_preview_accepts_frames_and_has_separate_timing_samples(self):
+        received = threading.Event()
+        renderer = _QtRenderer(lambda _: received.set())
+        for _ in range(2):
+            renderer.open()
+            try:
+                received.clear()
+                renderer.render(frame())
+                self.assertTrue(received.wait(1))
+            finally:
+                renderer.close()
+            self.assertEqual((renderer.frames, len(renderer.prepare_ms)), (1, 1))
+
+
+class DecoderReadTests(unittest.TestCase):
+    def test_short_reads_only_flag_unexpected_partial_eof(self):
+        class ShortPipe(io.BytesIO):
+            def readinto(self, buffer):
+                return super().readinto(buffer[:2])
+
+        for data, abort in ((b"abcdefgh", False), (b"abcdef", False), (b"abcdef", True)):
+            with self.subTest(size=len(data), abort=abort):
+                decoder = H264Decoder(StreamInfo(width=1, height=1))
+                decoder._frame_size = 4
+                decoder._proc = Mock(stdout=ShortPipe(data), stdin=io.BytesIO())
+                received = []
+                decoder.output_callback = received.append
+                if abort:
+                    decoder.abort()
+                decoder._read_loop()
+                if abort:
+                    self.assertFalse(received)
+                    with self.assertRaises(DecodeError):
+                        decoder.decode(Packet(data=b"late"))
+                else:
+                    self.assertEqual(
+                        [f.data for f in received],
+                        [data[i : i + 4] for i in range(0, len(data) - 3, 4)],
+                    )
+                if len(data) % 4 and not abort:
+                    with self.assertRaisesRegex(DecodeError, "2/4"):
+                        decoder.decode(Packet(data=b"next"))
+                    with self.assertRaisesRegex(DecodeError, "2/4"):
+                        decoder.flush()
+                else:
+                    self.assertIsNone(decoder._reader_error)
+
+    def test_reopen_after_abort_clears_pending_timestamps_and_reader_errors(self):
+        decoder = H264Decoder(StreamInfo(width=1, height=1))
+        decoder.abort()
+        decoder._reader_error = "old error"
+        decoder._discard_before_pts = 1200
+        decoder._pending_pts.append((500, time.perf_counter()))
+        decoder._frames.put(frame(4))
+        proc = Mock(stdout=io.BytesIO(b"abcd"), stderr=io.BytesIO(), stdin=io.BytesIO())
+        with patch("backend.media.video.codec.base.subprocess.Popen", return_value=proc):
+            decoder.open()
+            try:
+                self.assertFalse(decoder._aborted)
+                self.assertEqual([(f.pts, f.data) for f in decoder.flush()], [(0, b"abcd")])
+            finally:
+                decoder.close()
 
 
 class StreamLatencyTests(unittest.TestCase):

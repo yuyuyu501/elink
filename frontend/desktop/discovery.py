@@ -8,9 +8,10 @@ import platform
 import socket
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, QObject, QTimer, Signal
+from PySide6.QtCore import QByteArray, QIODevice, QObject, QSaveFile, QTimer, Signal
 from PySide6.QtNetwork import QAbstractSocket, QHostAddress, QNetworkProxy, QUdpSocket
 
 from backend.platform import detect
@@ -18,8 +19,9 @@ from backend.platform import detect
 from . import __version__
 from .network_candidates import network_candidates
 from .network_interfaces import network_interfaces
+from .paths import device_id_file
 from .wire import DISCOVERY_PROTOCOL as PROTOCOL
-from .wire import MAX_DATAGRAM, decode_discovery, discovery_bytes
+from .wire import MAX_DATAGRAM, decode_discovery, discovery_bytes, valid_id
 
 DISCOVERY_PORT = 49320
 DISCOVERY_PORTS = (DISCOVERY_PORT, 39220, 43220)
@@ -33,6 +35,7 @@ class DiscoveryService(QObject):
 
     peers_changed = Signal(list)
     status_changed = Signal(str)
+    issue_changed = Signal(str)
 
     def __init__(
         self,
@@ -59,6 +62,7 @@ class DiscoveryService(QObject):
         self._candidates: list[dict] = []
         self._last_targeted_queries: dict[tuple[str, int], float] = {}
         self._status = ""
+        self._issue = ""
 
         self._socket = QUdpSocket(self)
         self._socket.setProxy(QNetworkProxy(QNetworkProxy.ProxyType.NoProxy))
@@ -114,6 +118,7 @@ class DiscoveryService(QObject):
         else:
             ports = "/".join(map(str, self._ports))
             message = f"设备发现不可用：UDP {ports} 无法监听（{self._socket.errorString()}）"
+            self._report_issue(message)
             self.status_changed.emit(message)
             return False
         self._running = True
@@ -124,6 +129,7 @@ class DiscoveryService(QObject):
         return True
 
     def stop(self) -> None:
+        self._report_issue("")
         if not self._running:
             return
         self._timer.stop()
@@ -228,6 +234,7 @@ class DiscoveryService(QObject):
             bound, _interface = self._bindings.pop(ip)
             bound.close()
             bound.deleteLater()
+        issues = []
         for ip, interface in active.items():
             if ip in self._bindings:
                 self._bindings[ip] = (self._bindings[ip][0], interface)
@@ -238,10 +245,11 @@ class DiscoveryService(QObject):
                 bound.readyRead.connect(lambda bound=bound: self._read_datagrams(bound))
                 self._bindings[ip] = (bound, interface)
             else:
-                self.status_changed.emit(
-                    f"网卡 {interface['name']} 发现不可用：{bound.errorString()}"
-                )
+                message = f"网卡 {interface['name']} 发现不可用：{bound.errorString()}"
+                issues.append(message)
+                self.status_changed.emit(message)
                 bound.deleteLater()
+        self._report_issue("\n".join(dict.fromkeys(issues)))
         self._candidates = network_candidates(self._interfaces)
         targets = {(item["ip"], item["interface_index"]) for item in self._candidates}
         self._last_targeted_queries = {
@@ -250,6 +258,11 @@ class DiscoveryService(QObject):
             if target in targets
         }
         self._publish_status()
+
+    def _report_issue(self, message: str) -> None:
+        if message != self._issue:
+            self._issue = message
+            self.issue_changed.emit(message)
 
     def _publish_status(self) -> None:
         message = f"自动发现 · UDP {self._socket.localPort()} · {len(self._bindings)} 个网络地址"
@@ -423,6 +436,44 @@ def _machine_id() -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
+def _read_device_id(path: Path) -> str | None:
+    try:
+        with path.open(encoding="ascii") as file:
+            # 最长 64 位，允许一个行尾，额外读取一位以拒绝截断后才合法的值。
+            identity = file.read(66).removesuffix("\n")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise RuntimeError("无法读取设备 ID 文件 config/device_id.txt，请检查访问权限。") from exc
+    except UnicodeError:
+        raise RuntimeError("设备 ID 文件 config/device_id.txt 编码无效，请从备份恢复。") from None
+    if not valid_id(identity):
+        raise RuntimeError("设备 ID 文件 config/device_id.txt 内容无效，请从备份恢复。")
+    return identity
+
+
+def load_device_id(root: Path) -> str:
+    """正常启动持有数据目录锁后调用；只有第一次迁移才计算旧版设备 ID。"""
+    path = device_id_file(root)
+    saved = _read_device_id(path)
+    if saved is not None:
+        return saved
+
+    identity = _machine_id()
+    data = (identity + "\n").encode("ascii")
+    file = QSaveFile(str(path))
+    if not file.open(QIODevice.OpenModeFlag.WriteOnly):
+        raise RuntimeError("无法创建设备 ID 文件 config/device_id.txt，请检查数据目录权限。")
+    if file.write(data) != len(data):
+        file.cancelWriting()
+        raise RuntimeError("写入设备 ID 失败，请检查磁盘空间。")
+    if not file.commit():
+        raise RuntimeError("保存设备 ID 失败，请检查数据目录权限和磁盘空间。")
+    if _read_device_id(path) != identity:
+        raise RuntimeError("保存后无法核对设备 ID，请检查 config/device_id.txt。")
+    return identity
+
+
 def _valid_ip(value: str) -> bool:
     try:
         address = ipaddress.ip_address(value)
@@ -436,4 +487,4 @@ def _valid_ip(value: str) -> bool:
         return False
 
 
-__all__ = ["DiscoveryService", "DISCOVERY_PORT"]
+__all__ = ["DiscoveryService", "DISCOVERY_PORT", "load_device_id"]
